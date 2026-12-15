@@ -1,8 +1,8 @@
 {
-  "generatedAt": "2026-12-15T00:10:17.357793+00:00",
+  "generatedAt": "2026-12-15T01:27:45.696699+00:00",
   "dateRange": {
     "start": "2025-11-30",
-    "end": "2026-12-14"
+    "end": "2026-12-15"
   },
   "daily": [
     {
@@ -16306,10 +16306,10 @@
       "date": "2026-12-14",
       "human": {
         "claude": {
-          "tokens": 7228925073,
-          "cost": 2591.64,
+          "tokens": 7258555291,
+          "cost": 2599.49,
           "msgs": 0,
-          "prompts": 3956
+          "prompts": 3979
         },
         "codex": {
           "tokens": 0,
@@ -16326,8 +16326,51 @@
       },
       "automated": {
         "claude": {
-          "tokens": 3815063606,
-          "cost": 1439.67,
+          "tokens": 3849871319,
+          "cost": 1447.04,
+          "msgs": 0,
+          "prompts": 0
+        },
+        "codex": {
+          "tokens": 0,
+          "cost": 0.0,
+          "msgs": 0,
+          "prompts": 0
+        },
+        "other": {
+          "tokens": 0,
+          "cost": 0.0,
+          "msgs": 0,
+          "prompts": 0
+        }
+      }
+    },
+    {
+      "date": "2026-12-15",
+      "human": {
+        "claude": {
+          "tokens": 152391186,
+          "cost": 44.5,
+          "msgs": 0,
+          "prompts": 124
+        },
+        "codex": {
+          "tokens": 0,
+          "cost": 0.0,
+          "msgs": 0,
+          "prompts": 0
+        },
+        "other": {
+          "tokens": 0,
+          "cost": 0.0,
+          "msgs": 0,
+          "prompts": 0
+        }
+      },
+      "automated": {
+        "claude": {
+          "tokens": 276634668,
+          "cost": 78.46,
           "msgs": 0,
           "prompts": 0
         },
@@ -16350,10 +16393,10 @@
     "week": {
       "human": {
         "claude": {
-          "tokens": 54311347180,
-          "cost": 21713.43,
+          "tokens": 54340977398,
+          "cost": 21721.28,
           "msgs": 0,
-          "prompts": 29986
+          "prompts": 30009
         },
         "codex": {
           "tokens": 6385396941,
@@ -16368,16 +16411,16 @@
           "prompts": 0
         },
         "total": {
-          "tokens": 60696744121,
-          "cost": 21713.43,
+          "tokens": 60726374339,
+          "cost": 21721.28,
           "msgs": 0,
-          "prompts": 29986
+          "prompts": 30009
         }
       },
       "automated": {
         "claude": {
-          "tokens": 59433827914,
-          "cost": 26315.35,
+          "tokens": 59468635627,
+          "cost": 26322.72,
           "msgs": 0,
           "prompts": 0
         },
@@ -16394,18 +16437,18 @@
           "prompts": 0
         },
         "total": {
-          "tokens": 61535672390,
-          "cost": 26315.35,
+          "tokens": 61570480103,
+          "cost": 26322.72,
           "msgs": 0,
           "prompts": 0
         }
       },
       "all": {
         "claude": {
-          "tokens": 113745175094,
-          "cost": 48028.78,
+          "tokens": 113809613025,
+          "cost": 48044.0,
           "msgs": 0,
-          "prompts": 29986
+          "prompts": 30009
         },
         "codex": {
           "tokens": 8487241417,
@@ -16420,20 +16463,20 @@
           "prompts": 0
         },
         "total": {
-          "tokens": 122232416511,
-          "cost": 48028.78,
+          "tokens": 122296854442,
+          "cost": 48044.0,
           "msgs": 0,
-          "prompts": 29986
+          "prompts": 30009
         }
       }
     },
     "month": {
       "human": {
         "claude": {
-          "tokens": 166917222664,
-          "cost": 65090.69,
+          "tokens": 166946852882,
+          "cost": 65098.54,
           "msgs": 0,
-          "prompts": 69905
+          "prompts": 69928
         },
         "codex": {
           "tokens": 11597864716,
@@ -16448,16 +16491,16 @@
           "prompts": 0
         },
         "total": {
-          "tokens": 178515087380,
-          "cost": 65093.79,
+          "tokens": 178544717598,
+          "cost": 65101.64,
           "msgs": 0,
-          "prompts": 69905
+          "prompts": 69928
         }
       },
       "automated": {
         "claude": {
-          "tokens": 212939629583,
-          "cost": 92659.31,
+          "tokens": 212974437296,
+          "cost": 92666.68,
           "msgs": 0,
           "prompts": 0
         },
@@ -16474,18 +16517,18 @@
           "prompts": 0
         },
         "total": {
-          "tokens": 226500985674,
-          "cost": 92659.31,
+          "tokens": 226535793387,
+          "cost": 92666.68,
           "msgs": 0,
           "prompts": 0
         }
       },
       "all": {
         "claude": {
-          "tokens": 379856852247,
-          "cost": 157750.0,
+          "tokens": 379921290178,
+          "cost": 157765.22,
           "msgs": 0,
-          "prompts": 69905
+          "prompts": 69928
         },
         "codex": {
           "tokens": 25159220807,
@@ -16500,20 +16543,20 @@
           "prompts": 0
         },
         "total": {
-          "tokens": 405016073054,
-          "cost": 157753.1,
+          "tokens": 405080510985,
+          "cost": 157768.32,
           "msgs": 0,
-          "prompts": 69905
+          "prompts": 69928
         }
       }
     },
     "lifetime": {
       "human": {
         "claude": {
-          "tokens": 764226423427,
-          "cost": 522766.33,
+          "tokens": 764408444831,
+          "cost": 522818.68,
           "msgs": 0,
-          "prompts": 265198
+          "prompts": 265345
         },
         "codex": {
           "tokens": 856005087950,
@@ -16528,16 +16571,16 @@
           "prompts": 0
         },
         "total": {
-          "tokens": 1620231511377,
-          "cost": 1026767.79,
+          "tokens": 1620413532781,
+          "cost": 1026820.14,
           "msgs": 0,
-          "prompts": 265200
+          "prompts": 265347
         }
       },
       "automated": {
         "claude": {
-          "tokens": 467680074849,
-          "cost": 203397.36,
+          "tokens": 467991517230,
+          "cost": 203483.19,
           "msgs": 0,
           "prompts": 0
         },
@@ -16554,18 +16597,18 @@
           "prompts": 0
         },
         "total": {
-          "tokens": 659077260185,
-          "cost": 313754.15,
+          "tokens": 659388702566,
+          "cost": 313839.98,
           "msgs": 0,
           "prompts": 0
         }
       },
       "all": {
         "claude": {
-          "tokens": 1231906498276,
-          "cost": 726163.69,
+          "tokens": 1232399962061,
+          "cost": 726301.87,
           "msgs": 0,
-          "prompts": 265198
+          "prompts": 265345
         },
         "codex": {
           "tokens": 1047402273286,
@@ -16580,10 +16623,10 @@
           "prompts": 0
         },
         "total": {
-          "tokens": 2279308771562,
-          "cost": 1340521.94,
+          "tokens": 2279802235347,
+          "cost": 1340660.12,
           "msgs": 0,
-          "prompts": 265200
+          "prompts": 265347
         }
       }
     }
@@ -16594,16 +16637,16 @@
       "model": "claude-opus-5-5",
       "priceSource": "Anthropic list",
       "human": {
-        "tokens": 520536633320,
-        "cost": 230186.74
+        "tokens": 520688459817,
+        "cost": 230239.09
       },
       "automated": {
-        "tokens": 437102038880,
-        "cost": 194200.93
+        "tokens": 437343550307,
+        "cost": 194286.75
       },
       "all": {
-        "tokens": 957638672200,
-        "cost": 424387.67
+        "tokens": 958032010124,
+        "cost": 424525.85
       }
     },
     {
@@ -17053,15 +17096,15 @@
       "model": "claude-fable-5-2",
       "priceSource": "unpriced",
       "human": {
-        "tokens": 31820996828,
+        "tokens": 31851191735,
         "cost": 0.0
       },
       "automated": {
-        "tokens": 22025978685,
+        "tokens": 22095909639,
         "cost": 0.0
       },
       "all": {
-        "tokens": 53846975513,
+        "tokens": 53947101374,
         "cost": 0.0
       }
     },
@@ -17495,7 +17538,7 @@
       {
         "client": "claude",
         "model": "claude-fable-5-2",
-        "tokens": 53846975513
+        "tokens": 53947101374
       },
       {
         "client": "codex",
