@@ -1,10 +1,13 @@
-"""Forks, spawned children, resumes, counter resets and missing parent files.
+"""Forks, spawned children, resumes, counter resets, and files that are missing,
+cut short, damaged, duplicated or converted.
 
-Each session file must count the requests its own thread made and nothing
-else. The files are made up in the formats Codex has used, so their true
-usage is known; codex_sessions.py says how they are written.
+Each session must count the requests its own thread made and nothing else, and
+what the files can't settle must be reported. The files are made up in the
+formats Codex has used, so their true usage is known; codex_sessions.py says
+how they are written.
 """
 
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -15,7 +18,9 @@ from hypothesis import given, settings, strategies as st
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import extract
-from codex_sessions import VERSIONS, Codex, counted
+from codex_sessions import (
+    CLI_VERSIONS, VERSIONS, Codex, counted, miscounted, reasons, vector,
+)
 
 
 @pytest.fixture(params=VERSIONS)
@@ -23,8 +28,12 @@ def codex(request):
     return Codex(request.param)
 
 
-def reasons(result):
-    return result["accounting"]["unresolvedReasons"]
+def unresolved(result):
+    return result["accounting"]["unresolvedTokens"]
+
+
+def tokens(*usages):
+    return sum(vector(usages))
 
 
 # ── A fork ────────────────────────────────────────────────
@@ -53,10 +62,22 @@ def test_fork_of_a_thread_that_made_no_request(codex, tmp_path):
     codex.check(tmp_path)
 
 
+def test_everything_within_one_second(codex, tmp_path):
+    # started_at holds whole seconds only. The ids tell the turns apart.
+    codex.pace = 0.001
+    root = codex.thread().turn(2)
+    root.fork("child").turn(2)
+    root.spawn("agent", "all").turn()
+    root.spawn("plain agent").turn()
+    codex.check(tmp_path)
+    codex.check(tmp_path, missing=[root] if codex.version != "paginated" else [])
+
+
+@pytest.mark.parametrize("ids", [True, False])
 @pytest.mark.parametrize("version", ["copying", "paginated"])
-def test_own_turn_is_found_when_its_line_is_written_late(version, tmp_path):
-    # started_at is 1.5 s before the line's own timestamp.
-    codex = Codex(version)
+def test_own_turn_is_found_when_its_line_is_written_late(version, ids, tmp_path):
+    # The turn began 1.5 s before the line's own timestamp.
+    codex = Codex(version, ids)
     root = codex.thread().turn()
     root.fork("child").turn(2, flushed_late=1.5)
     codex.check(tmp_path)
@@ -71,22 +92,12 @@ def test_copy_that_kept_its_line_timestamps_is_still_a_copy(tmp_path):
     codex.check(tmp_path)
 
 
-def test_fork_from_before_turns_were_dated(tmp_path):
-    # Nothing in the file says where the child's own turns begin.
-    codex = Codex("undated")
-    root = codex.thread().turn(2)
-    child = root.fork("child").turn(2)
-    codex.version = "copying"
-    child.turn()  # resumed by a newer Codex, whose turns are dated
-    codex.check(tmp_path)
-
-
 def test_first_counter_can_move_further_than_its_last_request(codex, tmp_path):
     # An incomplete response adds to the total but not to last_token_usage.
     root = codex.thread().turn(2)
     child = root.fork("child").start().use(reported=False).turn()
     results = codex.check(tmp_path, flagged=[child])
-    assert reasons(results["child"]) == ["delta_last_mismatch"]
+    assert reasons(results[child]) == ["delta_last_mismatch"]
 
 
 @pytest.mark.parametrize("parent_requests", [1, 2])
@@ -101,6 +112,145 @@ def test_fork_through_a_fork_that_made_no_request(codex, tmp_path):
     root = codex.thread().turn(2)
     root.fork("idle").start().fork("child").start().resend().turn()
     codex.check(tmp_path)
+
+
+# ── Turns whose date proves nothing ───────────────────────
+
+
+def test_same_second_without_timed_ids_is_settled_by_the_parent(tmp_path):
+    codex = Codex("copying", ids=False)
+    codex.pace = 0.001
+    root = codex.thread().turn()
+    child = root.fork("child")  # in the second in which the copied turn began
+    codex.pace = 1
+    child.turn(2)
+    codex.check(tmp_path)
+    # Without the parent, the copied turn could be the child's own.
+    results = codex.check(tmp_path, missing=[root], flagged=[child])
+    assert reasons(results[child]) == ["undated_turn_start"]
+    assert unresolved(results[child]) == tokens(*root.requests.values())
+
+
+def test_own_turn_in_the_same_second_is_counted_and_reported(tmp_path):
+    codex = Codex("copying", ids=False)
+    codex.pace = 0.001
+    root = codex.thread().turn()
+    child = root.fork("child").turn(2)
+    results = codex.check(tmp_path, flagged=[child])
+    assert reasons(results[child]) == ["parent_stream_incomplete"]
+    codex.pace = 1
+    root.turn()  # its next counter shows that the child had copied all there was
+    codex.check(tmp_path)
+
+
+@pytest.mark.parametrize("ids", [True, False])
+def test_clock_that_was_set_back(ids, tmp_path):
+    codex = Codex("copying", ids)
+    root = codex.thread().turn()
+    codex.wait(3600)
+    root.turn()
+    codex.wait(-3600)
+    child = root.fork("child").turn()  # its copy holds a turn from the future
+    earlier = root.fork("earlier")
+    codex.wait(-3600)
+    earlier.turn()  # its own turn seems older than the thread
+    results = codex.scan(tmp_path)
+    for thread in (child, earlier):
+        assert reasons(results[thread]) == ["parent_disagrees"]
+    assert not miscounted({root: results[root]})
+
+
+# ── Before Codex 0.100 a turn left no start line ──────────
+
+
+def test_unmarked_fork_is_settled_by_a_parent_that_went_on(tmp_path):
+    codex = Codex("unmarked")
+    root = codex.thread().turn(2).turn()
+    child, early = root.fork("child"), root.fork("early", before=1)
+    blank, agent = root.fork("blank", before=0), root.spawn("agent")
+    root.turn()
+    child.turn(2).fork("grandchild").turn()
+    child.resend().turn()
+    for thread in (early, blank, agent):
+        thread.turn(2)
+    codex.version = "copying"  # resumed by a newer Codex, which marks its turns
+    for thread in (root, child, early, blank, agent):
+        thread.turn()
+    codex.check(tmp_path)
+
+
+def test_unmarked_fork_from_before_forks_named_their_parent(tmp_path):
+    codex = Codex("unmarked")
+    root = codex.thread().turn(2)
+    child = root.fork("child")
+    del child.lines[0]["payload"]["forked_from_id"]  # added in 0.90
+    root.turn()
+    child.turn()
+    codex.check(tmp_path)
+
+
+def test_parent_file_that_ends_inside_the_copy(tmp_path):
+    codex = Codex("unmarked")
+    root = codex.thread().turn(3)
+    child = root.fork("child").turn()
+    lost, own = root.requests[3], child.requests[4]
+    del root.lines[root.counters()[-1]:]
+    results = codex.scan(tmp_path)
+    assert counted(results[child]) == vector([lost, own])
+    assert reasons(results[child]) == ["parent_stream_incomplete"]
+    assert unresolved(results[child]) == tokens(lost, own)
+
+
+def test_parent_file_without_its_counters(tmp_path):
+    codex = Codex("unmarked")
+    root = codex.thread().turn(2)
+    child = root.fork("child").turn()
+    root.lines = root.lines[:root.counters()[0]]
+    results = codex.scan(tmp_path)
+    assert reasons(results[child]) == ["parent_stream_incomplete"]
+    assert unresolved(results[child]) == tokens(*root.requests.values(), *child.requests.values())
+
+
+@pytest.mark.parametrize("counters", [1, 2, 3])
+def test_parent_known_only_from_an_older_scan(counters, tmp_path):
+    codex = Codex("unmarked")
+    root = codex.thread().turn(2)
+    child = root.fork("child").turn()
+    root.turn()
+
+    def from_older_scan(results):
+        results[root]["token_stream"] = results[root]["token_stream"][:counters]
+        results[root]["_cache"] = {"present": False, "algo": extract.CODEX_SCAN_ALGO - 1}
+
+    results = codex.scan(tmp_path, edit=from_older_scan)
+    assert reasons(results[child]) == ["parent_stream_incomplete"]
+    if counters > 1:  # all that was copied
+        assert not miscounted({child: results[child]})
+
+
+def test_first_request_that_equals_the_parents_first(tmp_path):
+    codex = Codex("unmarked")
+    root = codex.thread().turn(usage=[1000, 700, 1]).turn()
+    agent = root.spawn("agent").turn(usage=[1000, 700, 1])  # copied nothing
+    codex.version = "copying"
+    agent.turn()  # a dated turn later in the file says nothing about the first one
+    result = codex.scan(tmp_path)[agent]
+    first, second = agent.requests.values()
+    assert counted(result) == vector([second])
+    assert reasons(result) == ["ambiguous_parent_prefix"]
+    assert unresolved(result) == tokens(first)
+
+
+def test_request_repeated_after_a_fork_from_an_earlier_turn(tmp_path):
+    # The same prompt sent again, with the same result as in the parent.
+    codex = Codex("unmarked")
+    root = codex.thread().turn().turn(usage=[5000, 700, 9]).turn()
+    again = root.fork("again", before=1).turn(usage=[5000, 700, 9]).turn()
+    result = codex.scan(tmp_path)[again]
+    repeated, new = again.requests.values()
+    assert counted(result) == vector([new])
+    assert reasons(result) == ["ambiguous_parent_prefix"]
+    assert unresolved(result) == tokens(repeated)
 
 
 # ── A spawned child ───────────────────────────────────────
@@ -172,57 +322,50 @@ def test_reset_before_and_after_a_fork(codex, tmp_path):
     codex.check(tmp_path)
 
 
+def test_counter_that_goes_back_without_a_reset(codex, tmp_path):
+    root = codex.thread().turn(3)
+    lines = root.counters()
+    root.lines[lines[1]]["payload"], root.lines[lines[2]]["payload"] = (
+        root.lines[lines[2]]["payload"], root.lines[lines[1]]["payload"])
+    results = codex.check(tmp_path, flagged=[root])
+    assert "counter_went_back" in reasons(results[root])
+
+
 # ── A missing parent file ─────────────────────────────────
 
 
-@pytest.mark.parametrize("version,make", [
-    ("copying", lambda root: root.fork("child")),
-    ("copying", lambda root: root.spawn("child", "all")),
-    ("copying", lambda root: root.spawn("child", 2)),  # no forked_from_id
-    ("paginated", lambda root: root.spawn("child", "all")),
-    ("paginated", lambda root: root.spawn("child", 1)),
-], ids=["fork", "spawn-all", "spawn-two-turns", "numbered-all", "numbered-one-turn"])
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("copy", ["fork", "all", 1, 2])
 @pytest.mark.parametrize("turns", [0, 1, 2])
-def test_copy_is_recognized_without_its_parent(version, make, turns, tmp_path):
+def test_copy_is_recognized_without_its_parent(version, copy, turns, tmp_path):
     codex = Codex(version)
     root = codex.thread().turn().turn(2).turn()
-    child = make(root)
+    child = root.fork("child") if copy == "fork" else root.spawn("child", copy)
     for _ in range(turns):
         child.turn(2, flushed_late=1.5)
-    codex.check(tmp_path, missing=[root])
+    by_reference = version == "paginated" and copy == "fork" and turns
+    codex.check(tmp_path, missing=[root], flagged=[child] if by_reference else [])
 
 
-@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("version", ["unmarked", *VERSIONS])
 def test_child_that_copied_nothing_is_whole_without_its_parent(version, tmp_path):
     codex = Codex(version)
     root = codex.thread().turn(2)
     child = root.spawn("child").turn(2)
-    # An undated child cannot show that its first counter was not a copy.
-    codex.check(tmp_path, missing=[root], flagged=[child] if version == "undated" else [])
+    # Without start lines a child cannot show that its first counter is its own.
+    codex.check(tmp_path, missing=[root], flagged=[child] if version == "unmarked" else [])
 
 
-def test_parent_that_is_gone_but_cached_is_not_missing(codex, tmp_path, monkeypatch):
-    monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "cache.sqlite")
-    root = codex.thread().turn(2).turn()
-    root.fork("child").start().resend().turn(2)
-    root.spawn("agent", 1).turn()
-    codex.check(tmp_path)  # writes the files
-    files = [str(tmp_path / f"{thread.file}.jsonl") for thread in codex.threads]
-
-    def scan(paths, scanner):
-        con = extract._cache_conn()
-        results = extract._scan_with_cache(
-            con, "codex", paths, scanner, workers=1, algo=extract.CODEX_SCAN_ALGO)
-        con.close()
-        return {stem: (result["daily"], reasons(result)) for stem, (_path, result)
-                in extract.reconcile_codex_results(results).items()}
-
-    before = scan(files, extract.scan_codex_file)
-    (tmp_path / "root.jsonl").unlink()
-    assert scan(files[1:], lambda path: pytest.fail(f"scanned {path} again")) == before
-    for thread in codex.threads:
-        assert counted({"daily": before[thread.file][0]}) == extract._codex_vector(thread.own)
-        assert before[thread.file][1] == []
+def test_unmarked_fork_without_its_parent(tmp_path):
+    # Its own turns cannot be told apart, so they stay with the inherited
+    # history. Counting it all would repeat that history for every fork.
+    codex = Codex("unmarked")
+    root = codex.thread().turn(2)
+    child = root.fork("child").turn()
+    result = codex.scan(tmp_path, missing=[root])[child]
+    assert counted(result) == vector([])
+    assert reasons(result) == ["undated_turn_start"]
+    assert unresolved(result) == tokens(*root.requests.values(), *child.requests.values())
 
 
 def test_missing_reference_is_flagged_even_when_the_count_looks_fresh(tmp_path):
@@ -232,35 +375,245 @@ def test_missing_reference_is_flagged_even_when_the_count_looks_fresh(tmp_path):
     # Repeats the parent's only request first: total equals last, as in a new thread.
     repeats = root.fork("repeats").start().resend().turn()
     results = codex.scan(tmp_path, missing=[root])
-    assert counted(results["plain"]) == extract._codex_vector(plain.own)
-    assert sum(counted(results["repeats"])) > sum(extract._codex_vector(repeats.own))
-    for name in ("plain", "repeats"):
-        assert reasons(results[name]) == ["unverified_initial_baseline"]
+    assert miscounted(results) == [
+        (["repeats"], vector([root.requests[1], repeats.requests[3]]), vector([repeats.requests[3]]))]
+    for thread in (plain, repeats):
+        assert reasons(results[thread]) == ["unverified_initial_baseline"]
 
 
-def test_what_a_missing_parent_leaves_unproven_is_flagged(tmp_path):
-    # Before turns were dated: the child's own turns cannot be told apart, so
-    # they stay with the inherited history instead of counting it twice.
-    codex = Codex("undated")
+def test_parent_that_is_gone_but_cached_is_not_missing(codex, tmp_path, monkeypatch):
+    monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "cache.sqlite")
+    root = codex.thread().turn(2).turn()
+    root.fork("child").start().resend().turn(2)
+    root.spawn("agent", 1).turn()
+    paths = codex.write(tmp_path)
+
+    def scan(files, scanner):
+        con = extract._cache_conn()
+        results = extract._scan_with_cache(
+            con, "codex", files, scanner, workers=1, algo=extract.CODEX_SCAN_ALGO)
+        con.close()
+        return {paths[path]: result
+                for path, result in extract.reconcile_codex_results(results).values()}
+
+    before = scan(list(paths), extract.scan_codex_file)
+    gone = next(iter(paths))
+    Path(gone).unlink()
+    after = scan(list(paths)[1:], lambda path: pytest.fail(f"scanned {path} again"))
+    for results in (before, after):
+        assert len(results) == 3 and not miscounted(results)
+        assert not any(reasons(result) for result in results.values())
+
+
+# ── The same session in several files ─────────────────────
+
+
+@pytest.mark.parametrize("copies", [{"file": "backup"}, {"home": "other"}],
+                         ids=["another name", "another home"])
+@pytest.mark.parametrize("version", ["unmarked", *VERSIONS])
+def test_copied_session_counts_once(version, copies, tmp_path):
+    codex = Codex(version)
     root = codex.thread().turn(2)
-    root.fork("older").turn()
-    results = codex.scan(tmp_path, missing=[root])
-    assert counted(results["older"]) == [0, 0, 0, 0, 0]
-    assert reasons(results["older"]) == ["undated_turn_start"]
+    child = root.fork("child")
+    root.turn()
+    root.copy(**copies)
+    root.turn()  # the copy is older than the file it was made from
+    if version == "paginated":
+        again = root.revert(before=1).turn()  # shares the thread's id, not its requests
+        again.copy(**{**copies, **({"file": "revert backup"} if "file" in copies else {})})
+        again.fork("later child").turn()
+    child.turn()
+    codex.check(tmp_path)
 
-    # A copy of one turn holds no start line or metadata of its parent's, so
-    # that turn's requests count again. Its earlier history does not.
+
+@pytest.mark.parametrize("copies", [{"file": "backup"}, {"home": "other"}],
+                         ids=["another name", "another home"])
+@pytest.mark.parametrize("extra", [1, 3])
+def test_copies_that_were_both_continued(codex, copies, extra, tmp_path):
+    root = codex.thread().turn(2)
+    twin = root.copy(**copies)
+    root.turn(2)
+    twin.turn(extra)
+    root.fork("child").turn()
+    twin.fork("other child").turn()
+    codex.check(tmp_path)
+
+
+def test_copies_made_before_the_first_request(codex, tmp_path):
+    blank = codex.thread().turn().fork("blank", before=0)
+    twin = blank.copy(home="other")
+    blank.turn()
+    twin.turn()
+    codex.check(tmp_path)
+
+
+@pytest.mark.parametrize("copies", [{"home": "other"}, {"file": "backup"}],
+                         ids=["same name", "another name"])
+def test_agent_kept_both_before_and_after_a_conversion(copies, tmp_path):
+    # The converted file holds only the last lines, all with one new timestamp.
     codex = Codex("copying")
-    root = codex.thread().turn(3).turn()
-    child = root.spawn("child", 1).turn()
+    root = codex.thread().turn(2)
+    agent = root.spawn("agent").turn(4)
+    agent.copy(**copies).convert(keep=2)
+    results = codex.scan(tmp_path)
+    if "home" in copies:
+        assert not miscounted(results)
+    else:
+        assert any(reasons(result) for thread, result in results.items()
+                   if thread.original is agent)
+
+
+def test_copy_that_lost_a_line_adds_nothing(codex, tmp_path):
+    root = codex.thread().turn(3)
+    twin = root.copy("backup")
+    del twin.lines[twin.counters()[1]]
+    codex.check(tmp_path)
+
+
+def test_sessions_that_share_a_file_name_both_count(codex, tmp_path):
+    for home in ("a", "b"):
+        thread = codex.thread(home).turn()
+        thread.file, thread.home = "session", home
+    codex.check(tmp_path)
+
+
+def test_copied_session_known_only_from_an_older_scan(tmp_path):
+    # Scans before v3 kept daily totals but no counters.
+    codex = Codex("copying")
+    root = codex.thread().turn(2)
+    twin = root.copy(home="gone")
+
+    def from_older_scan(results):
+        for key in ("token_stream", "meta", "events"):
+            del results[twin][key]
+        results[twin]["_cache"] = {"present": False, "algo": 2}
+
+    assert not miscounted(codex.scan(tmp_path, edit=from_older_scan))
+
+
+# ── Damaged files ─────────────────────────────────────────
+
+
+def spoil(thread, n, field, value):
+    """Replace a field of the thread's nth counter."""
+    thread.lines[thread.counters()[n]]["payload"]["info"][field] = value
+
+
+@pytest.mark.parametrize("value", [
+    None, "many", [1], {"input_tokens": "many"}, {"output_tokens": float("inf")}, {"input_tokens": {}},
+], ids=str)
+@pytest.mark.parametrize("n", [0, 1])
+def test_unreadable_last_request_keeps_its_counter(codex, n, value, tmp_path):
+    root = codex.thread().turn(2)
+    spoil(root, n, "last_token_usage", value)
+    root.fork("child").turn()
+    results = codex.check(tmp_path, flagged=[root])
+    assert reasons(results[root]) == ["missing_request_usage"]
+    assert unresolved(results[root]) == tokens(root.requests[n + 1])
+
+
+def test_unreadable_last_request_in_a_copy_still_matches(tmp_path):
+    codex = Codex("unmarked")
+    root = codex.thread().turn(2)
+    child = root.fork("child")
+    spoil(child, 0, "last_token_usage", "many")
+    root.turn()
+    child.turn()
+    codex.check(tmp_path)
+
+
+def test_unreadable_counter_is_reported(codex, tmp_path):
+    threads = [codex.thread(name).turn(3) for name in ("text", "type", "number", "cut", "last")]
+    text, kind, number, cut, last = threads
+    spoil(text, 1, "total_token_usage", "many")
+    spoil(kind, 1, "total_token_usage", {"input_tokens": []})
+    spoil(number, 1, "total_token_usage", None)
+    for thread, n in (cut, 1), (last, 2):
+        line = thread.counters()[n]
+        thread.lines[line] = json.dumps(thread.lines[line])[:-9] + "\n"
+    results = codex.scan(tmp_path)
+    for thread in threads:
+        assert "unreadable_counter" in reasons(results[thread])
+    # The next counter makes up for a lost one. Nothing follows the last.
+    assert [names for names, _got, _truth in miscounted(results)] == [["last"]]
+
+
+def test_unreadable_counter_in_a_copy_does_not_matter(codex, tmp_path):
+    root = codex.thread().turn(3)
+    agent = root.spawn("agent", "all").turn()
+    spoil(agent, 1, "total_token_usage", "many")
+    codex.check(tmp_path)
+
+
+def test_numbered_file_cut_short_before_a_fork(tmp_path):
+    codex = Codex("paginated")
+    root = codex.thread().turn(3)
+    child = root.fork("child").start().resend().turn()
+    lost = root.requests[3]
+    root.lines = root.lines[:root.counters()[-1]]
+    result = codex.scan(tmp_path)[child]
+    assert reasons(result) == ["unverified_initial_baseline"]
+    assert counted(result) == vector([lost, *child.requests.values()])
+
+
+def test_file_that_lost_its_first_line_is_reported(codex, tmp_path):
+    root = codex.thread().turn()
+    child = root.fork("child").turn()
+    plain = codex.thread("plain").turn()
+    for thread in (child, plain):
+        thread.lines = thread.lines[1:]  # now the child's copy of the parent's comes first
+    results = codex.scan(tmp_path)
+    assert not miscounted({root: results[root], plain: results[plain]})
+    for thread in (child, plain):
+        assert "missing_session_metadata" in reasons(results[thread])
+
+
+# ── Files that Codex converted to numbered lines ──────────
+
+
+@pytest.mark.parametrize("version", ["undated", "copying"])
+@pytest.mark.parametrize("missing", [False, True])
+def test_converted_files_keep_their_counts(version, missing, tmp_path):
+    codex = Codex(version)
+    root = codex.thread().turn(2).turn()
+    threads = [root, root.fork("fork").turn(), root.spawn("agent", "all").turn(2),
+               root.spawn("plain agent").turn(2)]
+    for thread in threads:
+        thread.convert()
+    # An agent's boundary now stands after its own first turns, not before them.
+    for thread in threads:
+        thread.turn()
+    threads[1].fork("child").turn()
+    codex.check(tmp_path, missing=[root] if missing else [])
+
+
+def test_converted_unmarked_fork_gets_start_lines_dated_by_the_copy(tmp_path):
+    codex = Codex("unmarked")
+    root = codex.thread().turn(2)
+    child = root.fork("child").turn()
+    codex.wait(3)
+    root.turn().convert()
+    child.convert().turn()
+    # The parent's metadata is gone, so only equal counters show the copy.
+    results = codex.check(tmp_path, flagged=[child])
+    assert reasons(results[child]) == ["ambiguous_parent_prefix"]
     results = codex.scan(tmp_path, missing=[root])
-    copied_turn = [4000, 2800, 4]
-    assert counted(results["child"]) == extract._codex_vector(
-        [a + b for a, b in zip(child.own, copied_turn)])
-    assert "parent_stream_unavailable" in reasons(results["child"])
+    assert reasons(results[child]) == ["parent_stream_unavailable"]
+
+
+def test_converted_agent_that_lost_its_earlier_lines_is_reported(tmp_path):
+    codex = Codex("copying")
+    root = codex.thread().turn(2)
+    agent = root.spawn("agent", "all").turn(4)
+    agent.convert(keep=2).turn()
+    result = codex.scan(tmp_path)[agent]
+    assert counted(result) == vector([agent.requests[n] for n in (5, 6, 7)])
+    assert "unverified_initial_baseline" in reasons(result)
 
 
 # ── Any mixture of these ──────────────────────────────────
+
+ORDER = list(CLI_VERSIONS)
 
 
 def grow(codex, steps):
@@ -268,20 +621,28 @@ def grow(codex, steps):
     for n, (what, who, size) in enumerate(steps):
         thread, name = codex.threads[who % len(codex.threads)], f"t{n}"
         turns = len(thread.turns())
+        codex.pace = 0.001 if what.startswith("quick") else 1
+        what = what.removeprefix("quick ")
         if what == "turn":
-            late = 0 if codex.version == "undated" else size
-            thread.turn(1 + size, flushed_late=late)
+            thread.turn(1 + size, flushed_late=size / 2)
         elif what == "wait":
             codex.wait(10_000 * size)
+        elif what == "upgrade":  # every thread can be resumed by a newer Codex
+            codex.version = ORDER[min(ORDER.index(codex.version) + 1, 3)]
+        elif what == "convert" and codex.version == "paginated" and not thread.numbered:
+            thread.convert()
+        elif what == "copy":
+            thread.copy(**[{"file": f"backup {n}"}, {"home": f"home {n}"}][size % 2])
         elif what == "fork":
             thread.fork(name)
         elif what == "early fork" and turns:
             thread.fork(name, before=size % turns)
         elif what == "spawn":
-            thread.spawn(name, (None, "all", 1, 2)[size] if turns else None)
-        elif what == "revert" and turns and codex.version == "paginated":
+            copies = turns and codex.version != "unmarked"
+            thread.spawn(name, (None, "all", 1, 2)[size] if copies else None)
+        elif what == "revert" and turns and thread.numbered:
             thread.revert(before=size % turns)
-        elif what == "review" and codex.version == "paginated":
+        elif what == "review" and thread.numbered:
             thread.review(name)
         elif thread.total and what == "first":
             step = ("resend", "compact", "reset", "incomplete")[size]
@@ -290,25 +651,27 @@ def grow(codex, steps):
 
 
 STEPS = st.lists(st.tuples(
-    st.sampled_from(["turn", "turn", "turn", "first", "wait", "fork", "early fork",
-                     "spawn", "spawn", "revert", "review"]),
+    st.sampled_from(["turn", "turn", "turn", "quick turn", "first", "wait", "fork", "quick fork",
+                     "early fork", "spawn", "spawn", "quick spawn", "revert", "review", "copy",
+                     "upgrade", "convert"]),
     st.integers(0, 30), st.integers(0, 3)), max_size=16)
 
 
-@pytest.mark.parametrize("version", VERSIONS)
-@settings(max_examples=120, deadline=None)
-@given(steps=STEPS, data=st.data())
-def test_every_file_counts_exactly_its_own_requests(version, steps, data):
-    codex = Codex(version)
+@pytest.mark.parametrize("version", ORDER)
+@settings(max_examples=150, deadline=None)
+@given(steps=STEPS, ids=st.booleans(), data=st.data())
+def test_every_file_counts_exactly_its_own_requests(version, steps, ids, data):
+    codex = Codex(version, ids)
     grow(codex, steps)
     with tempfile.TemporaryDirectory() as folder:
         results = codex.scan(folder)
-        for thread in codex.threads:
-            assert counted(results[thread.file]) == extract._codex_vector(thread.own), thread.file
+    assert not miscounted(results)
+    if ids and version != "unmarked":  # nothing is left to doubt but a request's size
+        assert not {why for result in results.values() for why in reasons(result)} - {
+            "delta_last_mismatch", "unverified_initial_baseline"}
     missing = data.draw(st.sets(st.sampled_from(codex.threads), max_size=3))
     with tempfile.TemporaryDirectory() as folder:
         results = codex.scan(folder, missing)
-        for thread in codex.threads:
-            if thread not in missing and (
-                    counted(results[thread.file]) != extract._codex_vector(thread.own)):
-                assert reasons(results[thread.file]), f"{thread.file} is wrong and not flagged"
+    for names, got, truth in miscounted(results):
+        assert any(reasons(result) for thread, result in results.items()
+                   if thread.name in names), f"{names} counts {got}, not {truth}, unreported"
