@@ -201,6 +201,30 @@ def test_child_that_copied_nothing_is_whole_without_its_parent(version, tmp_path
     codex.check(tmp_path, missing=[root], flagged=[child] if version == "undated" else [])
 
 
+def test_parent_that_is_gone_but_cached_is_not_missing(codex, tmp_path, monkeypatch):
+    monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "cache.sqlite")
+    root = codex.thread().turn(2).turn()
+    root.fork("child").start().resend().turn(2)
+    root.spawn("agent", 1).turn()
+    codex.check(tmp_path)  # writes the files
+    files = [str(tmp_path / f"{thread.file}.jsonl") for thread in codex.threads]
+
+    def scan(paths, scanner):
+        con = extract._cache_conn()
+        results = extract._scan_with_cache(
+            con, "codex", paths, scanner, workers=1, algo=extract.CODEX_SCAN_ALGO)
+        con.close()
+        return {stem: (result["daily"], reasons(result)) for stem, (_path, result)
+                in extract.reconcile_codex_results(results).items()}
+
+    before = scan(files, extract.scan_codex_file)
+    (tmp_path / "root.jsonl").unlink()
+    assert scan(files[1:], lambda path: pytest.fail(f"scanned {path} again")) == before
+    for thread in codex.threads:
+        assert counted({"daily": before[thread.file][0]}) == extract._codex_vector(thread.own)
+        assert before[thread.file][1] == []
+
+
 def test_missing_reference_is_flagged_even_when_the_count_looks_fresh(tmp_path):
     codex = Codex("paginated")
     root = codex.thread().turn()
