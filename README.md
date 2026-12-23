@@ -21,7 +21,7 @@ content, no file paths, no project names.
   1. **Line numbers**, in files begun by Codex 0.145 or later: the first line
      that is a spawned child's own (`subagent_history_start_ordinal`), or the
      file and line that a fork or reverted thread goes on from
-     (`history_base`).
+     (`history_base`). Spawned children count from zero in these files.
   2. **When each turn began.** A turn can't start before its thread exists,
      and a copied turn keeps its id and start time. Since Codex 0.100
      (February 2026), the ids of turns and threads hold the millisecond they

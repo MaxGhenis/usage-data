@@ -18,6 +18,7 @@ Codex rollout files carry cumulative ``total_token_usage`` counters in
 
   1. Line numbers (files begun by Codex 0.145 or later).
      ``subagent_history_start_ordinal`` is a spawned child's first own line.
+     Its copy leaves the parent's counters out, so it counts from zero.
      With ``history_base`` nothing is copied: it names the earlier file and
      the first line not inherited, and the last counter before that line is
      the starting point.
@@ -677,6 +678,14 @@ def scan_codex_file(path: str):
     end = _line_number(line)
     if end is None:
         end = _line_number(before)  # the last line can be half written
+    # In numbered files only a user's fork takes over a counter. An agent's copy
+    # leaves the parent's counters out, and a fork inside a session (its session
+    # id is another thread's) refers to them, up to this line, but starts at zero.
+    in_session = _id_str(own_meta.get("session_id")) not in (None, session_id)
+    parent_ends = _int_or_none(own_meta.get("forked_from_ordinal_exclusive"))
+    starts_at_zero = end is not None and not converted and (
+        not history_base or first_own is None and in_session
+        and None not in (parent_ends, history_base[1]) and history_base[1] <= parent_ends)
     return _reconcile_codex_result({
         "token_stream": [
             [ts, mdl or default_model, comp, last, reset, place(i, number), number]
@@ -689,6 +698,8 @@ def scan_codex_file(path: str):
             "parent_ids": sorted(parent_ids),
             "history_base": history_base,
             "continues": continues,
+            # Unless the file or the parent shows a counter that it took over.
+            "starts_at_zero": starts_at_zero,
             # Another thread's metadata directly follows this thread's own.
             "begins_with_copy": bool(foreign) and foreign[0] == own_line + 1,
             "identified": session_id is not None and (
@@ -873,12 +884,19 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
                     inherited_baseline = list(possible[0])
                 elif last is not None:
                     inherited_baseline = [max(0, t - l) for t, l in zip(total, last)]
-                    if tuple(inherited_baseline) not in possible and (
-                        meta.get("history_base") or any(inherited_baseline) and not any(
-                            not _written_after(parent["token_stream"][j], created)
-                            for parent in parents
-                            for j in _codex_totals(parent).get(tuple(inherited_baseline), []))
-                    ):
+                    parent_had_it = any(
+                        not _written_after(parent["token_stream"][j], created)
+                        for parent in parents
+                        for j in _codex_totals(parent).get(tuple(inherited_baseline), []))
+                    if meta.get("starts_at_zero") and not parent_had_it:
+                        inherited_baseline = [0, 0, 0]
+                    elif meta.get("history_base"):
+                        # Of several counters it can have taken over, one must
+                        # fit alone: the last request's, or this one sent again.
+                        fitting = {tuple(inherited_baseline), tuple(total)} & set(possible)
+                        if fitting != {tuple(inherited_baseline)}:
+                            doubts.add("unverified_initial_baseline")
+                    elif any(inherited_baseline) and not parent_had_it:
                         doubts.add("unverified_initial_baseline")
                 else:
                     doubts.add("missing_first_last_usage")
@@ -1187,12 +1205,12 @@ def _codex_base_totals(meta, by_file, seen=()):
     Paginated forks and reverts copy nothing. They name an earlier file and
     the first line of it they do not inherit, and continue from the last
     counter before that line. If that file has none there, its own
-    ``history_base`` leads further back, and a thread that continued nothing
-    started from zero. Empty if the file is gone or ends before that line; two
-    values if two copies of it went on separately.
+    ``history_base`` leads further back, down to a thread that started from
+    zero. Empty if the file is gone or ends before that line; two values if two
+    copies of it went on separately.
     """
     base = meta.get("history_base")
-    if not base:
+    if not base or meta.get("starts_at_zero"):
         return {(0, 0, 0)}
     if None in base or tuple(base) in seen:
         return set()
@@ -1245,7 +1263,8 @@ def reconcile_codex_results(results):
             parents, all_there = _with_earlier_files(
                 [parent for parent_id in meta.get("parent_ids", [])
                  for parent in by_id.get(parent_id, []) if parent is not result], by_file)
-            base_totals = _codex_base_totals(meta, by_file) if meta.get("history_base") else ()
+            base_totals = () if not meta.get("history_base") or meta.get("starts_at_zero") else (
+                _codex_base_totals(meta, by_file))
             result = _reconcile_codex_result(result, parents, base_totals, repeated, all_there)
         reconciled[label] = (path, result)
     # Indexes are only a runtime acceleration and never enter cache/output.

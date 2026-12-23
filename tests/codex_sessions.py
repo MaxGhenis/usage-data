@@ -19,7 +19,8 @@ The versions differ in what they save:
 * ``paginated``: from 0.145, lines are numbered. A fork or a reverted thread
   only names an earlier file and the first line it does not inherit
   (``history_base``). A spawned child still gets a copy, and its metadata
-  names its first own line (``subagent_history_start_ordinal``).
+  names its first own line (``subagent_history_start_ordinal``). The copy
+  leaves counters out, so the child counts from zero.
 
 ``Codex.check`` compares what the scanner counts for each file with the
 requests that file's own thread made.
@@ -106,10 +107,12 @@ class Thread:
         self.file_id = self.id
         self.file = f"rollout-{self.id}"
         self.original = self  # the thread whose file this one is a copy of
+        self.session = self.id  # an agent has its root thread's
         self.numbered = codex.version == "paginated"
         self.lines = []
         self.first = 0       # number of this file's first line (paginated)
         self.history = []    # (type, payload, file id, line number) it can see
+        self.hidden = 0      # turns in it that only its parent can go back to
         self.total = None    # Codex's running counter; None before any usage
         self.last = None
         self.requests = {}   # the truth: {serial number: usage} of its own requests
@@ -127,6 +130,8 @@ class Thread:
         self.history.append((kind, payload, self.file_id, number))
 
     def meta(self, **extra):
+        if self.codex.version == "paginated":
+            extra["session_id"] = self.session
         return {"id": self.id, "timestamp": self.codex.now.isoformat(), "source": "cli",
                 "originator": "codex_cli_rs",
                 "cli_version": CLI_VERSIONS[self.codex.version], **extra}
@@ -219,25 +224,38 @@ class Thread:
         again = Thread(self.codex, self.name, self.id)
         again.file_id = self.codex.new_id()
         again.file = f"rollout-{self.id}_{again.file_id}"
-        return again._refer(self.history[:self.turns()[before]])
+        again.session = self.session
+        kept = ("source", "forked_from_id", "forked_from_ordinal_exclusive")
+        return again._refer(self.history[:self.turns()[before]], fork=False, **{
+            key: value for key, value in self.lines[0]["payload"].items() if key in kept})
 
     def spawn(self, name, copy=None):
         """A subagent that sees nothing, "all", or this many of the last turns.
 
         A last-turns copy begins at a prompt, after that turn's start line, and
-        brings no metadata, so the child has no forked_from_id.
+        brings no metadata, so the child has no forked_from_id. "reference" is a
+        fork inside the session, which refers to all (paginated only).
         """
         self.codex.wait(3)
         source = {"subagent": {"thread_spawn": {"parent_thread_id": self.id}}}
         child = Thread(self.codex, name)
+        child.session = self.session
         if copy is None:
             child.write("session_meta", child.meta(source=source))
             return child
         child.numbered = self.numbered
         items, extra = list(self.history), {"forked_from_id": self.id}
+        if copy == "reference":
+            child._refer(items, source=source, **extra)
+            child.history = [item for item in child.history
+                             if item[1].get("type") != "token_count"]
+            child.hidden, child.total, child.last = len(child.turns()), None, None
+            return child
         prompts = [i for i, item in enumerate(items) if item[1].get("type") == "user_message"]
         if copy != "all" and copy < len(prompts):
             items, extra = items[prompts[-copy]:], {}
+        if self.numbered:
+            items = [item for item in items if item[1].get("type") != "token_count"]
         return child._copy(items, source=source, **extra)
 
     def review(self, name):
@@ -255,9 +273,10 @@ class Thread:
         """
         twin = Thread(self.codex, f"{self.name} copy", self.id)
         twin.file, twin.home, twin.file_id = file or self.file, home, self.file_id
-        twin.original, twin.numbered = self.original, self.numbered
+        twin.original, twin.numbered, twin.session = self.original, self.numbered, self.session
         twin.lines, twin.history = copy.deepcopy(self.lines), list(self.history)
         twin.first, twin.total, twin.last = self.first, self.total, self.last
+        twin.hidden = self.hidden
         twin.requests = dict(self.requests)
         return twin
 
@@ -296,14 +315,17 @@ class Thread:
             self.write(kind, payload)
         return self._take_over(items)
 
-    def _refer(self, items, **extra):
+    def _refer(self, items, fork=True, **extra):
         items = [item for item in items if item[0] != "session_meta"]
         if items:
             _kind, _payload, file, number = items[-1]
             self.first = number + 1
             extra["history_base"] = {"thread_id": file, "end_ordinal_exclusive": number + 1}
+            if fork:  # where the parent's part ends; a revert keeps this number
+                extra["forked_from_ordinal_exclusive"] = number + 1
         self.write("session_meta", self.meta(**extra))
         self.history[1:] = items
+        self.write("event_msg", {"type": "thread_settings_applied", "thread_id": self.id})
         return self._take_over(items)
 
     def _take_over(self, items):

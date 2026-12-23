@@ -264,6 +264,22 @@ def test_spawned_child_counts_only_its_own_requests(codex, tmp_path, copy):
     codex.check(tmp_path)
 
 
+def test_agent_starts_its_own_count_in_a_numbered_file(tmp_path):
+    codex = Codex("paginated")
+    root = codex.thread().turn(3)
+    copied, refers = root.spawn("copied", "all"), root.spawn("refers", "reference")
+    unsure = root.spawn("unsure", 1).start().use(reported=False).turn()
+    copied.turn(2)
+    refers.turn().turn(2)
+    again = refers.revert(before=2)
+    early = refers.revert(before=1)  # back to where only the parent's turn is left
+    refers.fork("fork of an agent").turn()
+    for thread in (again, early):
+        thread.turn(2)
+    codex.check(tmp_path, flagged=[unsure])
+    codex.check(tmp_path, missing=[root], flagged=[unsure])
+
+
 def test_child_of_a_fork_copies_counters_from_two_files(codex, tmp_path):
     root = codex.thread().turn(2)
     fork = root.fork("fork").turn()
@@ -448,6 +464,17 @@ def test_copies_that_were_both_continued(codex, copies, extra, tmp_path):
     codex.check(tmp_path)
 
 
+def test_renamed_copy_of_a_file_reverted_to_its_start(tmp_path):
+    # Under this name it could be the thread's first file, which a fork refers to.
+    codex = Codex("paginated")
+    root = codex.thread().turn()
+    child = root.fork("child").start().resend()
+    root.revert(before=0).turn().copy("backup").turn()
+    root.turn()
+    results = codex.scan(tmp_path)
+    assert not miscounted(results) or reasons(results[child]) == ["unverified_initial_baseline"]
+
+
 def test_copies_made_before_the_first_request(codex, tmp_path):
     blank = codex.thread().turn().fork("blank", before=0)
     twin = blank.copy(home="other")
@@ -547,7 +574,9 @@ def test_unreadable_counter_is_reported(codex, tmp_path):
     assert [names for names, _got, _truth in miscounted(results)] == [["last"]]
 
 
-def test_unreadable_counter_in_a_copy_does_not_matter(codex, tmp_path):
+@pytest.mark.parametrize("version", ["undated", "copying"])
+def test_unreadable_counter_in_a_copy_does_not_matter(version, tmp_path):
+    codex = Codex(version)
     root = codex.thread().turn(3)
     agent = root.spawn("agent", "all").turn()
     spoil(agent, 1, "total_token_usage", "many")
@@ -616,7 +645,7 @@ def test_converted_agent_of_a_parent_in_the_old_format(begun_by, tmp_path):
     codex = Codex("copying")
     root = codex.thread().turn(2)
     codex.version = begun_by
-    agent = root.spawn("agent", "all").turn(2).convert().turn()
+    root.spawn("agent", "all").turn(2).convert().turn()
     codex.check(tmp_path)
     codex.check(tmp_path, missing=[root])
 
@@ -657,11 +686,12 @@ def grow(codex, steps):
             thread.copy(**[{"file": f"backup {n}"}, {"home": f"home {n}"}][size % 2])
         elif what == "fork":
             thread.fork(name)
-        elif what == "early fork" and turns:
-            thread.fork(name, before=size % turns)
+        elif what == "early fork" and turns > thread.hidden:
+            thread.fork(name, before=thread.hidden + size % (turns - thread.hidden))
         elif what == "spawn":
             copies = turns and codex.version != "unmarked"
-            thread.spawn(name, (None, "all", 1, 2)[size] if copies else None)
+            how = (None, "all", 1, "reference" if thread.numbered else 2)[size]
+            thread.spawn(name, how if copies else None)
         elif what == "revert" and turns and thread.numbered:
             thread.revert(before=size % turns)
         elif what == "review" and thread.numbered:
