@@ -783,7 +783,7 @@ def _codex_parent_run(stream, parents, meta):
     return best
 
 
-def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0):
+def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_there=True):
     """Derive native requests from immutable, content-free per-file counters.
 
     Parent reconciliation deliberately happens after cache loading. A new
@@ -791,7 +791,7 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0):
     its children's size/mtime cache entries. ``base_totals`` are the counters
     this file can have taken over at its ``history_base``. The first
     ``repeated`` counters also stand in another file of this thread and count
-    there.
+    there. ``all_there``: no earlier file that a parent refers to is missing.
     """
     stream = result.get("token_stream", [])
     meta = result.get("meta", {})
@@ -853,7 +853,7 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0):
             in_parent = any(_same_counter(stream[i], parent["token_stream"][j])
                             for parent in parents
                             for j in _codex_totals(parent).get(tuple(total), []))
-            if in_parent != (i < inherited):
+            if in_parent != (i < inherited) and (in_parent or all_there):
                 doubts.add("parent_disagrees")
         if i < max(inherited, left_out):
             known_baseline = True
@@ -1070,7 +1070,9 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1):
                     "INSERT OR REPLACE INTO files "
                     "(path, stem, client, size, mtime, present, result, algo) "
                     "VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
-                    (p, Path(p).stem, client, size, mtime, json.dumps(res), algo),
+                    # Reconciliation derives a Codex file's requests anew each time.
+                    (p, Path(p).stem, client, size, mtime,
+                     json.dumps({k: v for k, v in res.items() if k != "events"}), algo),
                 )
                 res["_cache"] = {"algo": algo, "present": True}
         con.commit()
@@ -1208,15 +1210,17 @@ def _codex_base_totals(meta, by_file, seen=()):
 
 
 def _with_earlier_files(files, by_file):
-    """These files and the ones their ``history_base`` leads back to."""
-    found, waiting = {}, list(files)
+    """(these files and those their ``history_base`` leads back to, all there)."""
+    found, waiting, all_there = {}, list(files), True
     while waiting:
         result = waiting.pop(0)
         if id(result) not in found:
             found[id(result)] = result
             base = result["meta"].get("history_base")
-            waiting += by_file.get(base[0], []) if base else []
-    return list(found.values())
+            earlier = by_file.get(base[0], []) if base else []
+            all_there = all_there and bool(earlier or not base)
+            waiting += earlier
+    return list(found.values()), all_there
 
 
 def reconcile_codex_results(results):
@@ -1238,12 +1242,11 @@ def reconcile_codex_results(results):
         # Keep their published measurements and report them as unverified.
         if result.get("token_stream") and not _from_older_scan(result):
             meta = result["meta"]
-            parents = _with_earlier_files(
+            parents, all_there = _with_earlier_files(
                 [parent for parent_id in meta.get("parent_ids", [])
-                 for parent in by_id.get(parent_id, [])], by_file)
-            parents = [parent for parent in parents if parent is not result]
+                 for parent in by_id.get(parent_id, []) if parent is not result], by_file)
             base_totals = _codex_base_totals(meta, by_file) if meta.get("history_base") else ()
-            result = _reconcile_codex_result(result, parents, base_totals, repeated)
+            result = _reconcile_codex_result(result, parents, base_totals, repeated, all_there)
         reconciled[label] = (path, result)
     # Indexes are only a runtime acceleration and never enter cache/output.
     for _path, result, _repeated in files.values():

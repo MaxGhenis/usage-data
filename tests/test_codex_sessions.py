@@ -368,6 +368,15 @@ def test_unmarked_fork_without_its_parent(tmp_path):
     assert unresolved(result) == tokens(*root.requests.values(), *child.requests.values())
 
 
+def test_agent_of_a_fork_whose_own_source_is_missing(tmp_path):
+    # Line numbers settle what the agent copied, also from the missing file.
+    codex = Codex("paginated")
+    root = codex.thread().turn(2)
+    fork = root.fork("fork").turn()
+    fork.spawn("agent", "all").turn()
+    codex.check(tmp_path, missing=[root], flagged=[fork])
+
+
 def test_missing_reference_is_flagged_even_when_the_count_looks_fresh(tmp_path):
     codex = Codex("paginated")
     root = codex.thread().turn()
