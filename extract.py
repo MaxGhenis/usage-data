@@ -10,16 +10,31 @@ Codex accounting
 Codex rollout files carry cumulative ``total_token_usage`` counters in
 ``token_count`` events. Three accounting traps:
 
-* Forks inherit the parent's counters and can persist its history with
-  fresh outer timestamps. Any ``session_meta`` can declare a parent;
-  matching the child's leading token stream within that parent's stream
-  excludes copied events. The first counted child total minus its last
-  request is also excluded as an inherited baseline. The older structural
-  rule remains: adjacent leaf/ancestor metadata identifies replay until
-  a ``task_started`` whose preserved ``started_at`` agrees with its outer
-  timestamp. A parent reference alone does not discard native no-fork
-  spawn requests. Resume preserves the session identity; repeated totals
-  do not add usage. Wall-clock bursts alone are never replay evidence.
+* Inherited history. A fork, a spawned child or a reverted thread goes on
+  from an earlier counter, and its file may repeat the earlier lines under
+  new timestamps. None of that may count twice. What a file inherited is
+  read from the best evidence it offers, in this order:
+
+  1. ``subagent_history_start_ordinal``: Codex names the child's first own
+     line.
+  2. ``history_base``: nothing is copied; Codex names the earlier file and
+     the first line not inherited. The last counter before it is the
+     starting point.
+  3. Turn dates. A turn cannot start before its thread exists, and copied
+     ``task_started`` lines keep their ``started_at``. If a file declares a
+     parent and holds lines only another thread can have written (its
+     metadata, or a turn from before this thread was created), everything
+     before this thread's first own turn is inherited. Turns written
+     before Codex 0.119 have no date; then the direct parent decides (4).
+  4. The parent's counters: a leading run that equals a run in an
+     available parent's file, totals and last requests alike.
+  5. Otherwise the first own total minus its last request.
+
+  A parent reference alone removes nothing: a child that copied nothing
+  counts from zero. Bursts of lines in one second prove nothing either.
+  Usage these rules cannot place is still published, and reported as
+  unresolved. Resume continues in the same file; a repeated total adds
+  nothing.
 * Counter resets: an explicit all-zero ``total_token_usage`` vector ends
   the current billing epoch; later counters accrue again from zero and
   the epochs are summed. Partial downward wobbles inside an epoch still
@@ -96,7 +111,7 @@ N_FIELDS = 5
 # Bump when a scanner's accounting rules change: cached results carrying a
 # different algo version are rescanned (files still on disk) or served
 # as-is (rotated files — best available).
-CODEX_SCAN_ALGO = 3  # v3: parent streams, inherited baselines, request pricing
+CODEX_SCAN_ALGO = 4  # v3: parent streams, request pricing; v4: own-turn start, history_base
 CLAUDE_SCAN_ALGO = 2  # v2: fast-mode requests scanned as "<model>-fast"
 
 HUMAN_ORIGINS = {"human_direct", "human_delegated"}
@@ -301,6 +316,10 @@ def _id_str(value) -> str | None:
     return None
 
 
+def _int_or_none(value) -> int | None:
+    return value if isinstance(value, int) else None
+
+
 def _epoch_second(ts) -> int | None:
     """ISO-8601 timestamp -> UTC epoch second (naive values assumed UTC)."""
     if not isinstance(ts, str) or not ts.strip():
@@ -411,6 +430,68 @@ def _codex_signature(event):
             event[4])
 
 
+def _codex_own_start(starts, created_at):
+    """(line of the first own turn or None, saw copied starts, saw undated starts).
+
+    A turn cannot start before its thread exists. Copied ``task_started``
+    lines keep their original ``started_at``, so a start from before this
+    thread was created is inherited, and the first one from after it is the
+    thread's own. Line timestamps are not used while the creation time is
+    known: copies are stamped again when written, and a live start is
+    stamped when it is flushed, which can fall in a later second. Codex
+    before 0.119 wrote no ``started_at``; those starts stay undated.
+    """
+    created = _epoch_second(created_at)
+    copied = undated = False
+    for line, started, written in starts:
+        if started is None:
+            undated = True
+        elif (started == written) if created is None else (started >= created):
+            return line, copied, undated
+        else:
+            copied = True
+    return None, copied, undated
+
+
+def _codex_file_id(stem, session_id):
+    """Id of one rollout file: its thread's id, except after a revert.
+
+    ``thread/revert`` keeps the thread id and continues in a new file named
+    rollout-<time>-<thread id>_<file id>.
+    """
+    _before, reverted, file_id = stem.partition(f"{session_id}_")
+    return file_id if reverted else session_id
+
+
+def _codex_base_total(result, by_file):
+    """Counter value this file took over at its ``history_base``, if known.
+
+    Paginated forks and reverts copy nothing. They name an earlier file and
+    the first line of it they do not inherit, and continue from the last
+    counter before that line. If that file has none there, its own
+    ``history_base`` leads further back, and a thread that continued nothing
+    started from zero.
+    """
+    base = result.get("meta", {}).get("history_base")
+    seen = set()
+    while base and tuple(base) not in seen:
+        seen.add(tuple(base))
+        file_id, end = base
+        source = by_file.get(file_id)
+        if source is None:
+            return None
+        for event in reversed(source.get("token_stream", [])):
+            number = event[9] if len(event) > 9 else None
+            if number is None:
+                return None
+            if number < end:
+                return event[2]
+        base = source.get("meta", {}).get("history_base")
+        if not base:
+            return [0, 0, 0]
+    return None
+
+
 def _codex_parent_prefix(stream, parents, created_at):
     """Length of child's copied prefix matched within an available parent.
 
@@ -449,16 +530,16 @@ def _codex_parent_prefix(stream, parents, created_at):
     return best
 
 
-def _reconcile_codex_result(result, parents=()):
+def _reconcile_codex_result(result, parents=(), base_total=None):
     """Derive native requests from immutable, content-free per-file counters.
 
     Parent reconciliation deliberately happens after cache loading. A new
     or relocated parent therefore changes the result without invalidating
-    its children's size/mtime cache entries.
+    its children's size/mtime cache entries. ``base_total`` is the counter
+    at this file's ``history_base``, when that file is available.
     """
     stream = result.get("token_stream", [])
     meta = result.get("meta", {})
-    has_parent = bool(meta.get("parent_ids"))
     missing_parents = set(meta.get("parent_ids", ())) - {
         parent.get("meta", {}).get("session_id") for parent in parents
     }
@@ -473,9 +554,15 @@ def _reconcile_codex_result(result, parents=()):
         and tuple(stream[0][2]) == tuple(stream[0][3])
         and not any(event[5] or event[6] for event in stream)
     )
+    # Turns without a start time cannot be placed: part of what looks copied
+    # may be this thread's own. The direct parent's counters settle that, even
+    # by matching nothing. Without them it stays inherited and is disclosed.
+    undated = bool(meta.get("undated_turns"))
+    parent_known = any(parent.get("meta", {}).get("session_id") == meta.get("parent_id")
+                       for parent in parents)
     baseline = [0, 0, 0]
-    first_native = True
-    known_baseline = False
+    # A thread that continues nothing counts from zero.
+    known_baseline = not (meta.get("parent_ids") or meta.get("history_base"))
     daily = defaultdict(lambda: defaultdict(lambda: [0] * N_FIELDS))
     native = []
     reasons = set()
@@ -486,48 +573,52 @@ def _reconcile_codex_result(result, parents=()):
         reasons.add("ambiguous_parent_prefix")
     for i, event in enumerate(stream):
         ts, model, total, last, reset, structural, native_task = event[:7]
-        inherited = structural or i < prefix
+        inherited = i < prefix or (structural and not (undated and parent_known))
         if reset:
+            # A reset proves the next epoch starts at zero. Its first observed
+            # total can contain several requests; subtracting total-last would
+            # discard real post-reset work.
             baseline = [0, 0, 0]
             known_baseline = True
-            if not inherited:
-                # A native reset proves the next epoch starts at zero.
-                # Its first observed total can contain several requests;
-                # subtracting total-last would discard real post-reset work.
-                first_native = False
             continue
         delta = [max(0, t - b) for t, b in zip(total, baseline)]
         uncertain = False
         observed_tokens = sum(_codex_vector(delta))
         if inherited:
-            removed_prefix += sum(_codex_vector(delta))
+            removed_prefix += observed_tokens
             if ambiguous_prefix and i < prefix:
                 unresolved += observed_tokens
+            elif undated and not parent_known:
+                unresolved += observed_tokens
+                reasons.add("undated_turn_start")
             known_baseline = True
         elif any(delta):
-            if first_native and has_parent:
-                if last is not None:
+            if not known_baseline:
+                # First own counter of a thread that copied no counters: it
+                # stands at H + r for an inherited H and own work r.
+                known_baseline = True
+                inherited_baseline = None
+                if base_total is not None and all(b <= t for b, t in zip(base_total, total)):
+                    inherited_baseline = list(base_total)
+                elif last is not None:
                     inherited_baseline = [max(0, t - l) for t, l in zip(total, last)]
-                    additional = [max(0, b - old) for b, old in zip(inherited_baseline, baseline)]
-                    if any(additional):
-                        # The first child counter is H + r, with last == r.
-                        # Never let the inherited H enter the billed vector.
-                        removed_baseline += sum(_codex_vector(additional))
-                        verified = any(
-                            tuple(event[2]) == tuple(inherited_baseline)
-                            and (created_at is None or _epoch_second(event[0]) is None
-                                 or _epoch_second(event[0]) <= created_at)
-                            for parent in parents for event in parent.get("token_stream", [])
-                        )
-                        if not verified:
-                            uncertain = True
-                            reasons.add("unverified_initial_baseline")
-                        baseline = [max(a, b) for a, b in zip(baseline, inherited_baseline)]
-                        delta = [max(0, t - b) for t, b in zip(total, baseline)]
-                elif not known_baseline:
+                    if meta.get("history_base") or any(inherited_baseline) and not any(
+                        tuple(event[2]) == tuple(inherited_baseline)
+                        and (created_at is None or _epoch_second(event[0]) is None
+                             or _epoch_second(event[0]) <= created_at)
+                        for parent in parents for event in parent.get("token_stream", [])
+                    ):
+                        uncertain = True
+                        reasons.add("unverified_initial_baseline")
+                else:
                     uncertain = True
                     reasons.add("missing_first_last_usage")
-                first_native = False
+                if inherited_baseline is not None:
+                    # Never let the inherited H enter the billed vector.
+                    removed_baseline += sum(_codex_vector(inherited_baseline))
+                    baseline = inherited_baseline
+                    delta = [t - b for t, b in zip(total, baseline)]
+        if any(delta) and not inherited:
             if missing_parents and not native_task:
                 # A grandparent can prove only part of a copied prefix.
                 # Missing intermediate history remains uncertain until a
@@ -554,6 +645,8 @@ def _reconcile_codex_result(result, parents=()):
                 bucket = daily[_utc_day(ts)][model]
                 for j, value in enumerate(vector):
                     bucket[j] += value
+        elif uncertain:
+            unresolved += observed_tokens
         baseline = [max(a, b) for a, b in zip(baseline, total)]
     return {
         **{k: v for k, v in result.items() if k != "_signature_index"},
@@ -572,16 +665,19 @@ def scan_codex_file(path: str):
     """Scan metadata and token counters, retaining no prompts or messages.
 
     ``events`` holds [timestamp, model, vector5, request_input_tokens].
-    ``token_stream`` additionally retains cumulative/last components and
-    structural boundaries so available parents can be reconciled after
-    every file has been loaded, independently of file order and home.
+    ``token_stream`` additionally retains cumulative/last components, whether
+    the file itself shows a counter to be inherited or own, and its line
+    number, so available parents can be reconciled after every file has been
+    loaded, independently of file order and home.
     """
     model = first_model = source = originator = session_id = created_at = None
     parent_ids = set()
     ccusage_meta = {}
     forked_from = None
     replay_candidate = False
-    native_from = None
+    parent_id = history_base = own_from = None
+    other_meta = []  # lines holding another thread's session_meta
+    starts = []  # task_started: (line, started_at, line timestamp)
     events = []
     try:
         with open(path, "r", errors="replace") as f:
@@ -603,6 +699,18 @@ def scan_codex_file(path: str):
                     if session_id is None:
                         session_id = sid
                         created_at = p.get("timestamp") or obj.get("timestamp")
+                        parent_id = next(iter(_codex_parent_ids(p)), None)
+                        own_from = _int_or_none(p.get("subagent_history_start_ordinal"))
+                        base = p.get("history_base")
+                        if isinstance(base, dict):
+                            history_base = [_id_str(base.get("thread_id")),
+                                            _int_or_none(base.get("end_ordinal_exclusive"))]
+                            if None in history_base:
+                                history_base = None
+                            else:
+                                own_from = None  # a reference; nothing is copied
+                    elif sid is not None and sid != session_id:
+                        other_meta.append(i)
                     parent_ids.update(_codex_parent_ids(p))
                     if i == 0:
                         forked_from = _id_str(p.get("forked_from_id"))
@@ -643,26 +751,47 @@ def scan_codex_file(path: str):
                             except (ValueError, TypeError, OverflowError):
                                 total_aux = last_aux = [0, 0]
                             events.append((i, obj.get("timestamp") or "", model, comp,
-                                           last, _is_explicit_reset(totals), total_aux, last_aux))
-                    elif p.get("type") == "task_started" and native_from is None:
-                        started = _started_at_second(p.get("started_at"))
-                        if started is not None and started == _epoch_second(obj.get("timestamp")):
-                            native_from = i
+                                           last, _is_explicit_reset(totals), total_aux, last_aux,
+                                           _int_or_none(obj.get("ordinal"))))
+                    elif p.get("type") == "task_started":
+                        starts.append((i, _started_at_second(p.get("started_at")),
+                                       _epoch_second(obj.get("timestamp"))))
     except OSError:
         return None
-    if not events:
+    if not events and session_id is None:
         return None
     parent_ids.discard(session_id)
-    default_model = first_model or _fallback_codex_model(_utc_day(events[0][1]))
+    own_start, copied_start, undated = _codex_own_start(starts, created_at)
+    # A declared parent alone does not show that lines were copied: the file
+    # must also hold something only another thread can have written.
+    if own_start is not None:
+        copied = replay_candidate or bool(parent_ids) and (
+            copied_start or any(line < own_start for line in other_meta))
+    else:
+        # Dated copies prove that no own turn has begun. Adjacent metadata is
+        # accepted without them: a snapshot still being written.
+        copied = replay_candidate or bool(parent_ids) and copied_start and not undated
+
+    def placed(line, ordinal):
+        """(inherited, own) for one line; neither when the file cannot tell."""
+        if own_from is not None and ordinal is not None:
+            return ordinal < own_from, ordinal >= own_from  # Codex says so itself
+        return (copied and (own_start is None or line < own_start),
+                own_start is not None and line > own_start)
+
+    default_model = first_model or _fallback_codex_model(
+        _utc_day(events[0][1]) if events else "")
     result = {
         "token_stream": [
-            [ts, mdl or default_model, comp, last, reset,
-             replay_candidate and (native_from is None or idx < native_from),
-             native_from is not None and idx > native_from, total_aux, last_aux]
-            for idx, ts, mdl, comp, last, reset, total_aux, last_aux in events
+            [ts, mdl or default_model, comp, last, reset, *placed(idx, ordinal),
+             total_aux, last_aux, ordinal]
+            for idx, ts, mdl, comp, last, reset, total_aux, last_aux, ordinal in events
         ],
         "meta": {"source": source, "originator": originator,
                  "session_id": session_id, "parent_ids": sorted(parent_ids),
+                 "parent_id": parent_id, "history_base": history_base,
+                 "undated_turns": copied and own_from is None and (
+                     undated or (own_start is None and not copied_start)),
                  "created_at": created_at, **ccusage_meta},
     }
     return _reconcile_codex_result(result)
@@ -829,6 +958,7 @@ def _dedupe_codex_paths(results):
 
     Content ranks before home names, so relocating identical rollouts does
     not change accounting. A stable serialized result breaks residual ties.
+    A thread without counters is kept: it can still be someone's parent.
     """
     def rank_prefix(path, result):
         cache = result.get("_cache", {})
@@ -858,7 +988,8 @@ def _dedupe_codex_paths(results):
 
     by_stem = {}
     for path, result in results.items():
-        if not result or not (result.get("daily") or result.get("token_stream")):
+        if not (result.get("daily") or result.get("token_stream")
+                or result.get("meta", {}).get("session_id")):
             continue
         stem = Path(path).stem
         if stem not in by_stem or prefer((path, result), by_stem[stem]):
@@ -869,12 +1000,14 @@ def _dedupe_codex_paths(results):
 def reconcile_codex_results(results):
     """Reconcile every child against all available parent streams at once."""
     by_stem = _dedupe_codex_paths(results)
-    by_id = defaultdict(list)
-    for _path, result in by_stem.values():
-        if result.get("token_stream"):
+    by_id, by_file = defaultdict(list), {}
+    for stem in sorted(by_stem):
+        result = by_stem[stem][1]
+        if "token_stream" in result:
             sid = result.get("meta", {}).get("session_id")
             if sid:
                 by_id[sid].append(result)
+                by_file.setdefault(_codex_file_id(stem, sid), result)
     reconciled = {}
     for stem, (path, result) in by_stem.items():
         cache = result.get("_cache", {})
@@ -885,7 +1018,8 @@ def reconcile_codex_results(results):
         ):
             parents = [p for parent_id in result.get("meta", {}).get("parent_ids", [])
                        for p in by_id.get(parent_id, []) if p is not result]
-            result = _reconcile_codex_result(result, parents)
+            result = _reconcile_codex_result(
+                result, parents, _codex_base_total(result, by_file))
         reconciled[stem] = (path, result)
     # Indexes are only a runtime acceleration and never enter cache/output.
     for entries in by_id.values():
