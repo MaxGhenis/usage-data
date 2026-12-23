@@ -125,6 +125,11 @@ These cases lose usage, and `accounting.codex` doesn't report it:
 None of the three was found in the 18,968 session files checked on
 December 23, 2026, of 29,098 on the machine.
 
+One rarer case counts too much instead, also without a report, and that check
+didn't look for it: a session from before Codex 0.100 was copied, both copies
+were continued, and the one that was forked is gone. The fork's copied history
+is then counted again.
+
 ### What the lane homes add
 
 `python3 lane_share.py` prints Codex tokens and cost per month over all
