@@ -90,18 +90,29 @@ CODEX_ROOTS = [
     )
     for sub in ("sessions", "archived_sessions")
 ] + [Path(p) for p in glob.glob(str(HOME / ".openclaw/agents/*/agent/codex-home/sessions"))]
-# Subfleet moved lane homes out of ~/.codex-N. Discover both direct homes
-# and nested homes (for example codex-N/.codex/sessions), without following
-# session trees to discover more roots. Stem dedup below handles moves.
-for _lane in sorted((HOME / ".subfleet/lanes").glob("codex-*")):
-    for _dirpath, _dirnames, _files in os.walk(_lane):
-        for _sub in ("sessions", "archived_sessions"):
-            if _sub in _dirnames:
-                CODEX_ROOTS.append(Path(_dirpath) / _sub)
-                _dirnames.remove(_sub)
-        _dirnames[:] = [d for d in _dirnames if d not in {
-            "node_modules", ".git", "plugins", "skills", "logs", "tmp",
-        }]
+
+
+def _lane_session_roots(lanes):
+    """Session folders below each ``codex-*`` lane home.
+
+    Subfleet moved lane homes out of ~/.codex-N. They are direct homes or
+    nested ones (codex-N/.codex/sessions). Session trees are not searched for
+    more roots; stem dedup handles sessions that moved between homes.
+    """
+    roots = []
+    for lane in sorted(lanes.glob("codex-*")):
+        for dirpath, dirnames, _files in os.walk(lane):
+            for sub in ("sessions", "archived_sessions"):
+                if sub in dirnames:
+                    roots.append(Path(dirpath) / sub)
+                    dirnames.remove(sub)
+            dirnames[:] = [d for d in dirnames if d not in {
+                "node_modules", ".git", "plugins", "skills", "logs", "tmp",
+            }]
+    return roots
+
+
+CODEX_ROOTS += _lane_session_roots(HOME / ".subfleet/lanes")
 
 CLAUDE_ROOT = HOME / ".claude" / "projects"
 
