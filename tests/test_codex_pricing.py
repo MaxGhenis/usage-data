@@ -18,6 +18,7 @@ from extract import (
 )
 
 
+# The first rates are those in OpenAI's launch post, openai.com/index/gpt-5-6.
 CUTS = [
     ("gpt-5.6-sol", "2026-08-21", (5.0, .5, 30.0), (4.0, .4, 20.0)),
     ("gpt-5.6", "2026-08-21", (5.0, .5, 30.0), (4.0, .4, 20.0)),

@@ -147,9 +147,10 @@ HUMAN_ORIGINS = {"human_direct", "human_delegated"}
 # OpenAI rows: developers.openai.com/api/docs/pricing, each model's own
 # page under /api/docs/models, and /api/docs/changelog (read 2026-12-23).
 # PRICING retains launch rates for undated callers; OPENAI_RATE_CHANGES
-# supplies later standard rates at UTC start of day. OpenAI bills cache
-# writes at 1.25x input from GPT-5.6 on. Codex logs them only since 0.146,
-# as cache_write_input_tokens inside input_tokens; the scanner does not
+# supplies later standard rates at UTC start of day. GPT-5.6's launch rates,
+# with cached input at 90% off, are in openai.com/index/gpt-5-6. OpenAI bills
+# cache writes at 1.25x input from GPT-5.6 on. Codex logs them only since
+# 0.146, as cache_write_input_tokens inside input_tokens; the scanner does not
 # read that field, so those tokens are priced as plain input.
 #
 # Keys are model tiers. resolve_price() matches a key only when the rest
@@ -212,10 +213,9 @@ _UNPRICED = {"input": 0.0, "cached": 0.0, "output": 0.0, "source": "unpriced"}
 # Date-only announcements take effect at 00:00 UTC by convention. The
 # gpt-5.6 alias is explicitly documented as routing to gpt-5.6-sol.
 #
-# Sol's August cut was promotional, "at least through November 21" in the
-# changelog. The model page lists $5/$0.50/$30 again. No changelog entry
-# dates the return; OpenAI's email to API customers put it at November 30
-# (runtimewire.com/article/gpt-5-6-sol-promo-pricing-november-30-customer-email).
+# Sol's August cut was promotional, "at least through November 21, 2026" in
+# the changelog. The model page lists $5/$0.50/$30 again. OpenAI's pages no
+# longer say when that began; the README names the reports of November 30.
 _GPT_5_6_SOL_CHANGES = [
     ("2026-08-21", {"input": 4.0, "cached": 0.40, "output": 20.0}),
     ("2026-11-30", {"input": 5.0, "cached": 0.50, "output": 30.0}),

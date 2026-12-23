@@ -16,31 +16,42 @@ content, no file paths, no project names.
 - **Codex history is counted once.** A Codex session file keeps a running
   total. A fork, a spawned child or a reverted thread goes on from an earlier
   total, and its file often repeats the earlier lines under new timestamps.
-  Each file counts only what its own thread added. What it inherited is read
-  from the best evidence it offers, in this order:
-  1. The number Codex gives for the first line that is a spawned child's own
-     (`subagent_history_start_ordinal`).
-  2. The file and line that Codex says a fork or a reverted thread goes on
-     from (`history_base`).
-  3. Turn dates. A turn can't start before its thread exists. So in a file
-     that names a parent, an older turn or another thread's metadata shows
-     that lines were copied, and everything before the thread's first own
-     turn is inherited.
-  4. Totals at the start of the file that the parent's file has too. This
-     also settles forks from before Codex 0.119, whose turns have no dates.
-  5. Otherwise, the first total minus the last request.
+  Each file counts only what its own thread added. Copied lines come first in
+  a file, and the best evidence there is decides where the thread's own begin:
+  1. **Line numbers**, in files begun by Codex 0.145 or later: the first line
+     that is a spawned child's own (`subagent_history_start_ordinal`), or the
+     file and line that a fork or reverted thread goes on from
+     (`history_base`).
+  2. **When each turn began.** A turn can't start before its thread exists,
+     and a copied turn keeps its id and start time. Since Codex 0.100
+     (February 2026), the ids of turns and threads hold the millisecond they
+     were made. Without such ids, a turn from the same second as its thread
+     proves nothing.
+  3. **The parent's file.** Totals at the start that the parent's file has too
+     are copies. What follows is the thread's own if the parent's file shows
+     what came next there. If it ends at that point, lines may be missing from
+     it, and what follows is reported.
+  4. Otherwise, the first total minus the last request.
 
   Naming a parent is not enough: a child that copied nothing counts in full.
   Nor is timing: several updates in one second can be real work, and a copy
   can take many seconds.
+- **A Codex session in several files counts once.** Copies in another home or
+  under another name are recognized by the thread's id and by totals with the
+  same timestamps. If two copies were both continued, the later work of each
+  counts.
 - **Codex counter resets.** An all-zero total starts a new count, and the
-  counts are added up. Smaller dips and rate-limit-only updates are ignored.
+  counts are added up. If a total goes down in any other way, nothing counts
+  until it catches up, and the file is reported. Rate-limit-only updates are
+  ignored.
 - **What stays uncertain is published and reported.** `accounting.codex` in
   `usage.json` holds `unresolvedFiles` and `unresolvedTokens`: the session
-  files with a doubt about origin, date or size, and the tokens it touches,
-  most of which are still right. Typical causes are a parent file that is
-  gone and a total that moved further than its last request.
-  `legacyCacheOnlyTokens` are tokens from files no longer on disk.
+  files with a doubt about origin, date or size, and the tokens it touches.
+  Those tokens are counted, unless they look like a copy or stand in a file
+  that begins with one and doesn't show where it ends. Typical causes are a
+  parent file that is gone or ends too early, a total that moved further than
+  its last request, and a damaged line. `legacyCacheOnlyTokens` are tokens
+  from files no longer on disk.
 - **Claude requests deduplicated globally** by `(message.id, requestId)`,
   keeping the **most complete** record (largest token total): subagent
   transcripts stream several usage snapshots per request (the first is a
@@ -73,10 +84,29 @@ content, no file paths, no project names.
   totals; per day, whichever source knows more tokens wins wholesale.
 - **Coverage:** `~/.codex{,-2,-3,-4}/{sessions,archived_sessions}`, the same
   two folders anywhere under `~/.subfleet/lanes/codex-*`, OpenClaw codex
-  homes, and `~/.claude/projects` (including `subagents/` transcripts). A
-  session found in several homes counts once.
+  homes, and `~/.claude/projects` (including `subagents/` transcripts).
+  - The search under the lane homes skips folders named `node_modules`,
+    `.git`, `plugins`, `skills`, `logs` and `tmp`. It doesn't look for more
+    session folders inside one it has found, but it reads every session file
+    in there.
+  - Only `.jsonl` files are read. Codex can be set to compress old sessions
+    to `.jsonl.zst`; those keep their last cached result, if there is one.
 - **Human or automated** comes from [Logpile](https://logpile.ai)'s
-  classification of where each session started.
+  classification of where each session started. Sessions that Logpile doesn't
+  know, which can include those in the lane homes, are classed by their own
+  metadata:
+  - Codex: spawned children and `codex exec` runs are automated, sessions
+    from the desktop app or VS Code are human, and everything else is
+    automated, the terminal included.
+  - Claude Code: a subagent takes its parent session's class and is automated
+    if that is unknown too. Any other session is human.
+
+### What only the lane homes hold
+
+`python3 lane_share.py` prints Codex tokens and cost per month over all
+session folders, without the ones under `~/.subfleet/lanes`, and the
+difference. It works on a temporary copy of the scan cache and publishes
+nothing.
 
 ### Codex prices
 
@@ -84,13 +114,28 @@ Dollars per million tokens. A change applies from 00:00 UTC on its date.
 
 | Model | From | Input | Cached input | Output | Source |
 |---|---|---:|---:|---:|---|
-| GPT-5.6 Terra | launch | 2.50 | 0.25 | 15 | [changelog](https://developers.openai.com/api/docs/changelog): cut 20% on July 30 |
-| GPT-5.6 Terra | 2026-07-30 | 2 | 0.20 | 12 | [model page](https://developers.openai.com/api/docs/models/gpt-5.6-terra) |
-| GPT-5.6 Luna | launch | 1 | 0.10 | 6 | [changelog](https://developers.openai.com/api/docs/changelog): cut 80% on July 30 |
-| GPT-5.6 Luna | 2026-07-30 | 0.20 | 0.02 | 1.20 | [model page](https://developers.openai.com/api/docs/models/gpt-5.6-luna) |
-| GPT-5.6 Sol | launch | 5 | 0.50 | 30 | [changelog](https://developers.openai.com/api/docs/changelog): input cut 20%, output 33% on August 21 |
-| GPT-5.6 Sol | 2026-08-21 | 4 | 0.40 | 20 | [changelog](https://developers.openai.com/api/docs/changelog): promotional |
-| GPT-5.6 Sol | 2026-11-30 | 5 | 0.50 | 30 | [model page](https://developers.openai.com/api/docs/models/gpt-5.6-sol); date from [a report of OpenAI's email](https://runtimewire.com/article/gpt-5-6-sol-promo-pricing-november-30-customer-email) |
+| GPT-5.6 Terra | launch | 2.50 | 0.25 | 15 | [launch post](https://openai.com/index/gpt-5-6/) |
+| GPT-5.6 Terra | 2026-07-30 | 2 | 0.20 | 12 | [July 30 post](https://openai.com/index/advancing-the-price-performance-frontier-with-gpt-5-6/), [model page](https://developers.openai.com/api/docs/models/gpt-5.6-terra) |
+| GPT-5.6 Luna | launch | 1 | 0.10 | 6 | [launch post](https://openai.com/index/gpt-5-6/) |
+| GPT-5.6 Luna | 2026-07-30 | 0.20 | 0.02 | 1.20 | [July 30 post](https://openai.com/index/advancing-the-price-performance-frontier-with-gpt-5-6/), [model page](https://developers.openai.com/api/docs/models/gpt-5.6-luna) |
+| GPT-5.6 Sol | launch | 5 | 0.50 | 30 | [launch post](https://openai.com/index/gpt-5-6/) |
+| GPT-5.6 Sol | 2026-08-21 | 4 | 0.40 | 20 | [changelog](https://developers.openai.com/api/docs/changelog), promotional |
+| GPT-5.6 Sol | 2026-11-30 | 5 | 0.50 | 30 | [model page](https://developers.openai.com/api/docs/models/gpt-5.6-sol) |
+
+Two of these rest on more than the page named:
+
+- **Cached input at launch and during Sol's promotion.** The launch post gives
+  input and output prices and a 90% discount for cached input, which is where
+  0.25, 0.10, 0.50 and 0.40 come from. OpenAI's pages no longer show Sol's
+  0.40; [RuntimeWire](https://runtimewire.com/article/gpt-5-6-sol-promo-pricing-november-30-customer-email)
+  read it on OpenAI's model page while the promotion ran.
+- **November 30, the end of Sol's promotion.** OpenAI's changelog only says "at
+  least through November 21, 2026", and its other pages no longer mention the
+  promotion. The date comes from RuntimeWire's report of an email from OpenAI
+  to a customer, from [a customer on OpenAI's forum](https://community.openai.com/t/20-price-reduction-for-gpt-5-6-sol-api-codex-credits-and-chatgpt-work/1391726)
+  who describes the same email, and from [TokenCost](https://tokencost.app/blog/gpt-5-6-sol-promo-ends-november-30),
+  which quoted OpenAI's pricing page in November. They leave open whether the
+  promotion still covered November 30 itself. Here it doesn't.
 
 Every other model here has one rate, listed on its model page.
 
@@ -122,13 +167,15 @@ per model, so they don't describe the figures published now.
 uv run --no-project --with pytest --with hypothesis python -m pytest -q
 ```
 
-- `tests/test_codex_sessions.py`: forks, spawned children, resumes, counter
-  resets and missing parents, in the file formats Codex has used, and random
-  mixtures of them. Every file must count exactly its own thread's requests.
+- `tests/test_codex_sessions.py`: forks, spawned children, resumes and counter
+  resets, and files that are missing, cut short, damaged, duplicated or
+  converted, in the file formats Codex has used, and random mixtures of them.
+  Every session must count exactly its own requests or report a doubt.
 - `tests/test_codex_inheritance.py`: matching a parent's counters, the scan
   cache, and what is reported as unresolved.
 - `tests/test_codex_pricing.py`: every OpenAI rate, its dates, and long
   requests.
+- `tests/test_lane_share.py`: the lane report, and that it changes nothing.
 - `tests/test_accounting_properties.py`: every billed Claude request is
   counted exactly once at its billed vector, per-day totals equal the sum
   over unique requests, the result is independent of file order, and no model
