@@ -1,10 +1,16 @@
-"""Show how much Codex usage comes only from the session folders of lane homes.
+"""Show what including the session folders of lane homes adds to Codex usage.
 
     python3 lane_share.py
 
 Prints tokens and cost at list prices per month: over all session folders,
-without the files under ~/.subfleet/lanes, and the difference. A session that
-also sits in another home counts there, so it is not in the difference.
+without the files under ~/.subfleet/lanes, and the difference. Both sides are
+reconciled on their own, so the difference is the effect of including the lane
+folders: a parent or a copy in there can change what a file elsewhere counts.
+What a session elsewhere holds too is not in the difference.
+
+Usage without a usable date shows as a blank month here. usage.json leaves it
+out of its daily rows and totals. The dollar columns are rounded separately, so
+they can differ by a cent.
 
 It changes and publishes nothing. It works on a temporary copy of the scan
 cache, writes no usage.json and uses no network. Until the refresh has scanned

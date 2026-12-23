@@ -132,6 +132,17 @@ N_FIELDS = 5
 # Bump when a scanner's accounting rules change: cached results carrying a
 # different algo version are rescanned (files still on disk) or served
 # as-is (rotated files — best available).
+#
+# Before raising CODEX_SCAN_ALGO, see to the version 5 rows of files that are
+# gone by then. They keep their counters (token_stream) but not the priced
+# requests (events), and their daily totals were saved before any comparison
+# with a parent's file. Under a new version, aggregate_codex would price those
+# totals at the ordinary rate, long requests included. _codex_files would drop
+# a longer row for a shorter backup that shares a counter with it. So first
+# reconcile and price these rows from the saved counters, and keep the counters
+# that the backup lacks. Rows from version 2 hold daily totals only, so their
+# long requests can't be priced, and they give way only to a file of the same
+# name.
 CODEX_SCAN_ALGO = 5  # v3: counters kept, requests priced; v5: whose counter each one is
 CLAUDE_SCAN_ALGO = 2  # v2: fast-mode requests scanned as "<model>-fast"
 

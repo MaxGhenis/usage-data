@@ -16,8 +16,9 @@ content, no file paths, no project names.
 - **Codex history is counted once.** A Codex session file keeps a running
   total. A fork, a spawned child or a reverted thread goes on from an earlier
   total, and its file often repeats the earlier lines under new timestamps.
-  Each file counts only what its own thread added. Copied lines come first in
-  a file, and the best evidence there is decides where the thread's own begin:
+  Each file counts only what its own thread added, apart from the
+  [known gaps](#known-gaps-in-the-codex-counts). Copied lines come first in a
+  file, and the best evidence there is decides where the thread's own begin:
   1. **Line numbers**, in files begun by Codex 0.145 or later: the first line
      that is a spawned child's own (`subagent_history_start_ordinal`), or the
      file and line that a fork or reverted thread goes on from
@@ -39,14 +40,18 @@ content, no file paths, no project names.
 - **A Codex session in several files counts once.** Copies in another home or
   under another name are recognized by the thread's id and by totals with the
   same timestamps. If two copies were both continued, the later work of each
-  counts.
+  counts, with one exception under
+  [known gaps](#known-gaps-in-the-codex-counts).
 - **Codex counter resets.** An all-zero total starts a new count, and the
-  counts are added up. If a total goes down in any other way, nothing counts
-  until it catches up, and the file is reported. Rate-limit-only updates are
-  ignored.
-- **What stays uncertain is published and reported.** `accounting.codex` in
-  `usage.json` holds `unresolvedFiles` and `unresolvedTokens`: the session
-  files with a doubt about origin, date or size, and the tokens it touches.
+  counts are added up. Input, cached input and output are held back
+  separately. If one goes down in any other way, it adds nothing until it
+  catches up, while the others still count, and the file is reported.
+  Rate-limit-only updates are ignored.
+- **What the scanner finds uncertain is published and reported.** It doesn't
+  notice every case: see [known gaps](#known-gaps-in-the-codex-counts).
+  `accounting.codex` in `usage.json` holds `unresolvedFiles` and
+  `unresolvedTokens`: the session files with a doubt about origin, date or
+  size, and the tokens it touches.
   Those tokens are counted, unless they look like a copy or stand in a file
   that begins with one and doesn't show where it ends. Typical causes are a
   parent file that is gone or ends too early, a total that moved further than
@@ -101,11 +106,34 @@ content, no file paths, no project names.
   - Claude Code: a subagent takes its parent session's class and is automated
     if that is unknown too. Any other session is human.
 
-### What only the lane homes hold
+### Known gaps in the Codex counts
+
+These cases lose usage, and `accounting.codex` doesn't report it:
+
+- **A spawned child's earlier requests.** The first total saved in the child's
+  file covers more than its last request, and the part before that request
+  happens to equal a total in the parent's file. That part is taken for the
+  parent's and left out.
+- **Two continued copies with the same totals.** A session was copied before
+  its first request, both files kept the same name, and both were continued.
+  If every total in one also stands in the other, only one of them counts.
+- **A fork's request that equals its parent's.** An early fork, from before
+  Codex 0.100, goes on from an earlier turn. Its next request has the same size
+  as the parent's next one and is saved within about a second of the total
+  before it. It is taken for a copy and left out.
+
+None of the three was found in the 18,968 session files checked on
+December 23, 2026, of 29,098 on the machine.
+
+### What the lane homes add
 
 `python3 lane_share.py` prints Codex tokens and cost per month over all
 session folders, without the ones under `~/.subfleet/lanes`, and the
-difference. It works on a temporary copy of the scan cache and publishes
+difference. That is the effect of including the lane folders: a file there can
+also change what a file elsewhere counts. Usage without a usable date shows as
+a blank month here and is left out of the daily rows and totals in
+`usage.json`. The dollar columns are rounded separately, so they can differ by
+a cent. The report works on a temporary copy of the scan cache and publishes
 nothing.
 
 ### Codex prices
