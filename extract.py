@@ -124,10 +124,13 @@ HUMAN_ORIGINS = {"human_direct", "human_delegated"}
 # context at these rates (no long-context premium). cache_read is the
 # cache-hit rate — 0.1x input, except 0.05x on Opus 5.5 and 0.025x on
 # Fable 5.1; cw5m/cw1h are prompt-cache write rates (1.25x / 2x input).
-# OpenAI rows: developers.openai.com/api/docs/models and /changelog.
+# OpenAI rows: developers.openai.com/api/docs/pricing, each model's own
+# page under /api/docs/models, and /api/docs/changelog (read 2026-12-23).
 # PRICING retains launch rates for undated callers; OPENAI_RATE_CHANGES
-# supplies later standard rates at UTC start of day. Codex's usage
-# counters do not expose separately billable cache writes.
+# supplies later standard rates at UTC start of day. OpenAI bills cache
+# writes at 1.25x input from GPT-5.6 on. Codex logs them only since 0.146,
+# as cache_write_input_tokens inside input_tokens; the scanner does not
+# read that field, so those tokens are priced as plain input.
 #
 # Keys are model tiers. resolve_price() matches a key only when the rest
 # of the id is a date stamp or a Codex product variant, never a version
@@ -178,7 +181,7 @@ PRICING = {
     "gpt-5.2":         {"input": 1.75, "cached": 0.175, "output": 14.0, "source": "OpenAI list (codex rate)"},
     "gpt-5.1":         {"input": 1.25, "cached": 0.125, "output": 10.0, "source": "OpenAI list"},
     "gpt-5":           {"input": 1.25, "cached": 0.125, "output": 10.0, "source": "OpenAI list"},
-    "gpt-4.1":         {"input": 2.0,  "cached": 0.20, "output": 8.0,  "source": "OpenAI list"},
+    "gpt-4.1":         {"input": 2.0,  "cached": 0.50, "output": 8.0,  "source": "OpenAI list"},
     "o3":              {"input": 2.0,  "cached": 0.50, "output": 8.0,  "source": "OpenAI list"},
     "o4-mini":         {"input": 1.1,  "cached": 0.275, "output": 4.4, "source": "OpenAI list"},
     "codex-mini":      {"input": 1.5,  "cached": 0.375, "output": 6.0, "source": "OpenAI list"},
@@ -188,9 +191,18 @@ _UNPRICED = {"input": 0.0, "cached": 0.0, "output": 0.0, "source": "unpriced"}
 
 # Date-only announcements take effect at 00:00 UTC by convention. The
 # gpt-5.6 alias is explicitly documented as routing to gpt-5.6-sol.
+#
+# Sol's August cut was promotional, "at least through November 21" in the
+# changelog. The model page lists $5/$0.50/$30 again. No changelog entry
+# dates the return; OpenAI's email to API customers put it at November 30
+# (runtimewire.com/article/gpt-5-6-sol-promo-pricing-november-30-customer-email).
+_GPT_5_6_SOL_CHANGES = [
+    ("2026-08-21", {"input": 4.0, "cached": 0.40, "output": 20.0}),
+    ("2026-11-30", {"input": 5.0, "cached": 0.50, "output": 30.0}),
+]
 OPENAI_RATE_CHANGES = {
-    "gpt-5.6-sol": [("2026-08-21", {"input": 4.0, "cached": 0.40, "output": 20.0})],
-    "gpt-5.6": [("2026-08-21", {"input": 4.0, "cached": 0.40, "output": 20.0})],
+    "gpt-5.6-sol": _GPT_5_6_SOL_CHANGES,
+    "gpt-5.6": _GPT_5_6_SOL_CHANGES,
     "gpt-5.6-terra": [("2026-07-30", {"input": 2.0, "cached": 0.20, "output": 12.0})],
     "gpt-5.6-luna": [("2026-07-30", {"input": 0.2, "cached": 0.02, "output": 1.2})],
 }
@@ -244,8 +256,9 @@ def resolve_price(
     rates for old callers. Long-context eligibility uses one request's
     total input (including cache hits), never a daily/cumulative sum.
 
-    GPT-5.4/5.5 use ccusage 20.0.24's per-request convention despite the
-    official pages' "full session" wording; see README for that limit.
+    OpenAI's price page applies the long-context rates request by request.
+    The GPT-5.4 and GPT-5.5 model pages still say "for the full session";
+    the price page, which lists both models, is followed here.
     """
     m = (model or "").lower()
     best = None

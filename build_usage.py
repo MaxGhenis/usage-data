@@ -4,8 +4,8 @@
 Data source: raw Claude Code and Codex session JSONL on this machine,
 processed by extract.py (see its docstring for the accounting rules).
 Headlines: usage is dated to when each API call happened (per-event
-timestamps, UTC), Codex fork/spawn replays are excluded through parent
-prefix matching, inherited baselines, and structural boundaries. Counter resets are
+timestamps, UTC), Codex history that a fork, spawned child or reverted
+thread inherits is not counted again, Codex counter resets are
 summed as billing epochs, Claude messages are deduplicated across
 resumed session files, and Claude cache-creation tokens are captured and
 priced. Every model is priced at its own generation's list rates
@@ -510,17 +510,17 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
                 "Costs computed at public API list prices (standard tier; "
                 "no Batch/Flex modifiers). Codex events use rates for their "
                 "UTC usage date, with announced changes effective at UTC "
-                "start of day, and per-request long-context rates above "
-                "272,000 input tokens for GPT-5.4/5.5/5.6 and GPT-6 tiers "
-                "with a long-context price. GPT-5.4/5.5 follow ccusage's "
-                "per-request convention despite official full-session wording. "
+                "start of day, and OpenAI's long-context rates for each "
+                "request above 272,000 input tokens on GPT-5.4/5.5/5.6 and "
+                "GPT-6 tiers. Codex cache writes are priced as plain input. "
                 "Legacy cache rows without request context sizes use dated "
                 "short-context rates and are reported under accounting.codex. "
                 "Usage is dated to "
                 "when each API call happened (per-message timestamps, UTC). "
-                "Codex fork/spawn replays are excluded through parent-prefix "
-                "matching, inherited baseline subtraction, and structural "
-                "task boundaries; genuine counter resets are summed as billing "
+                "Codex history that a fork, spawned child or reverted thread "
+                "inherits is not counted again, and usage whose origin the "
+                "session files cannot prove is reported under "
+                "accounting.codex; genuine counter resets are summed as billing "
                 "epochs; Claude API requests are deduplicated across stream "
                 "snapshots and resumed sessions by (message id, request id), "
                 "keeping the most complete record; Claude cache-creation "

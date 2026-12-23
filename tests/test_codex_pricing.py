@@ -13,7 +13,9 @@ from hypothesis import given, settings, strategies as st
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import build_usage
-from extract import DailyUsage, aggregate_codex, cost_usd, resolve_price, scan_codex_file
+from extract import (
+    PRICING, DailyUsage, aggregate_codex, cost_usd, resolve_price, scan_codex_file,
+)
 
 
 CUTS = [
@@ -22,6 +24,36 @@ CUTS = [
     ("gpt-5.6-terra", "2026-07-30", (2.5, .25, 15.0), (2.0, .2, 12.0)),
     ("gpt-5.6-luna", "2026-07-30", (1.0, .1, 6.0), (.2, .02, 1.2)),
 ]
+# GPT-5.6 Sol's August price was promotional; the launch price came back.
+CHANGES = CUTS + [
+    ("gpt-5.6-sol", "2026-11-30", (4.0, .4, 20.0), (5.0, .5, 30.0)),
+    ("gpt-5.6", "2026-11-30", (4.0, .4, 20.0), (5.0, .5, 30.0)),
+]
+
+# Standard rates on OpenAI's price and model pages, read 2026-12-23:
+# developers.openai.com/api/docs/pricing and /api/docs/models/<model>.
+OPENAI_PAGES = {
+    "gpt-6-astra": (10, 1, 50),
+    "gpt-6-sol": (2, .2, 10),
+    "gpt-6-luna": (.1, .01, .5),
+    "gpt-5.6-sol": (5, .5, 30),
+    "gpt-5.6": (5, .5, 30),
+    "gpt-5.6-terra": (2, .2, 12),
+    "gpt-5.6-luna": (.2, .02, 1.2),
+    "gpt-5.5": (5, .5, 30),
+    "gpt-5.4": (2.5, .25, 15),
+    "gpt-5.4-mini": (.75, .075, 4.5),
+    "gpt-5.3-codex": (1.75, .175, 14),
+    "gpt-5.2-codex": (1.75, .175, 14),
+    "gpt-5.2": (1.75, .175, 14),
+    "gpt-5.1-codex-max": (1.25, .125, 10),
+    "gpt-5.1": (1.25, .125, 10),
+    "gpt-5": (1.25, .125, 10),
+    "gpt-4.1": (2, .5, 8),
+    "o3": (2, .5, 8),
+    "o4-mini": (1.1, .275, 4.4),
+    "codex-mini-latest": (1.5, .375, 6),
+}
 
 
 def _rates(model, timestamp, request_input=None):
@@ -29,9 +61,21 @@ def _rates(model, timestamp, request_input=None):
     return r["input"], r["cached"], r["output"]
 
 
-@pytest.mark.parametrize("model,cut,before,after", CUTS)
-def test_price_cut_applies_at_utc_midnight(model, cut, before, after):
-    boundary = datetime.fromisoformat(cut).replace(tzinfo=timezone.utc)
+@pytest.mark.parametrize("model,rates", OPENAI_PAGES.items())
+def test_openai_rates_match_the_public_pages(model, rates):
+    assert _rates(model, "2026-12-23") == rates
+
+
+def test_every_openai_row_is_checked_against_a_public_page():
+    # gpt-5.3 is sold as gpt-5.3-codex, and codex-mini as codex-mini-latest.
+    checked = [resolve_price(model) for model in OPENAI_PAGES]
+    for tier, row in PRICING.items():
+        assert tier.startswith("claude-") or any(row is rates for rates in checked), tier
+
+
+@pytest.mark.parametrize("model,change,before,after", CHANGES)
+def test_price_change_applies_at_utc_midnight(model, change, before, after):
+    boundary = datetime.fromisoformat(change).replace(tzinfo=timezone.utc)
     assert _rates(model, boundary - timedelta(microseconds=1)) == before
     assert _rates(model, boundary) == after
     assert _rates(model + "-2026-07-09", boundary) == after
@@ -177,7 +221,7 @@ def test_scanner_to_build_prices_each_native_request(tmp_path):
 
 @settings(max_examples=80, deadline=None)
 @given(
-    cut=st.sampled_from(CUTS),
+    cut=st.sampled_from(CHANGES),
     requests=st.lists(st.tuples(
         st.integers(-2, 2),
         st.integers(0, 400_000),
@@ -255,9 +299,11 @@ def test_missing_request_size_uses_base_rate_and_discloses_uncertainty(tmp_path)
     ("gpt-5.5", (.76, 1.37001, .08)),
 ])
 def test_matches_ccusage_20_0_24_request_context_probe(model, expected):
-    # Pinned binary observations, reproduced by codex-fix/ccusage_long_context_probe.py
-    # under ~/reviews/usage-reconciliation-2026-09-28/. The final short request
-    # shares the same rollout as the long request and returns to base rates.
+    # What ccusage 20.0.24 reported, in dollars, for three requests in one
+    # made-up session file: exactly 272,000 input tokens (200,000 of them
+    # cached) with 10,000 output tokens, the same with one input token more,
+    # and 10,000 input with 1,000 output. Only the second is over the limit;
+    # the third is back at the base rates although it shares the session.
     requests = [(272_000, 200_000, 10_000), (272_001, 200_000, 10_000), (10_000, 0, 1_000)]
     observed = [cost_usd(model, [inp - cached, 0, 0, cached, out], "2026-09-20", inp)
                 for inp, cached, out in requests]
@@ -281,4 +327,5 @@ def test_pricing_metadata_preserves_initial_rates_and_utc_as_of(monkeypatch):
     assert pricing["initialRates"]["gpt-5.6-sol"] == {"input": 5, "cached": .5, "output": 30}
     assert pricing["rateChanges"]["gpt-5.6-sol"] == [
         ("2026-08-21", {"input": 4, "cached": .4, "output": 20}),
+        ("2026-11-30", {"input": 5, "cached": .5, "output": 30}),
     ]
