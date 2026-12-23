@@ -6,7 +6,8 @@ The formats come from the public source of openai/codex (codex-rs, releases
 * Every line is stamped when it is written, so copied history gets new line
   timestamps. A copied ``task_started`` keeps its turn's id and ``started_at``.
 * Thread and turn ids are version-7 UUIDs: they hold the millisecond they were
-  made. ``Codex(version, ids=False)`` leaves that evidence out.
+  made. ``Codex(version, ids=False)`` leaves that evidence out, for the versions
+  that don't number their lines.
 * A fork's counter starts from the last ``token_count`` it inherited.
 
 The versions differ in what they save:
@@ -170,7 +171,8 @@ class Thread:
         """
         self.codex.wait(5)
         n = next(self.codex.serial)
-        usage = usage or [1000 * n, 700 * n, n]
+        # Sizes that don't add up to each other, or two sums could look alike.
+        usage = usage or [1000 * n, 500 * n + n * n, n ** 3]
         self.total = [a + b for a, b in zip(self.total or [0, 0, 0], usage)]
         self.requests[n] = usage
         if reported or self.last is None:

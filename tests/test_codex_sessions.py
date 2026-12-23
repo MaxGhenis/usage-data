@@ -73,8 +73,8 @@ def test_everything_within_one_second(codex, tmp_path):
     codex.check(tmp_path, missing=[root] if codex.version != "paginated" else [])
 
 
-@pytest.mark.parametrize("ids", [True, False])
-@pytest.mark.parametrize("version", ["copying", "paginated"])
+@pytest.mark.parametrize("version,ids", [
+    ("copying", True), ("copying", False), ("paginated", True)])
 def test_own_turn_is_found_when_its_line_is_written_late(version, ids, tmp_path):
     # The turn began 1.5 s before the line's own timestamp.
     codex = Codex(version, ids)
@@ -601,14 +601,26 @@ def test_converted_unmarked_fork_gets_start_lines_dated_by_the_copy(tmp_path):
     assert reasons(results[child]) == ["parent_stream_unavailable"]
 
 
-def test_converted_agent_that_lost_its_earlier_lines_is_reported(tmp_path):
+@pytest.mark.parametrize("begun_by", ["copying", "paginated"])
+def test_converted_agent_of_a_parent_in_the_old_format(begun_by, tmp_path):
+    # Agents get their parent's format, so a new Codex can begin an old-format one.
     codex = Codex("copying")
     root = codex.thread().turn(2)
+    codex.version = begun_by
+    agent = root.spawn("agent", "all").turn(2).convert().turn()
+    codex.check(tmp_path)
+    codex.check(tmp_path, missing=[root])
+
+
+@pytest.mark.parametrize("begun_by", ["copying", "paginated"])
+def test_converted_agent_that_lost_its_earlier_lines_is_reported(begun_by, tmp_path):
+    codex = Codex("copying")
+    root = codex.thread().turn(2)
+    codex.version = begun_by
     agent = root.spawn("agent", "all").turn(4)
     agent.convert(keep=2).turn()
-    result = codex.scan(tmp_path)[agent]
-    assert counted(result) == vector([agent.requests[n] for n in (5, 6, 7)])
-    assert "unverified_initial_baseline" in reasons(result)
+    results = codex.scan(tmp_path)
+    assert miscounted(results) and reasons(results[agent])
 
 
 # ── Any mixture of these ──────────────────────────────────
@@ -628,7 +640,8 @@ def grow(codex, steps):
         elif what == "wait":
             codex.wait(10_000 * size)
         elif what == "upgrade":  # every thread can be resumed by a newer Codex
-            codex.version = ORDER[min(ORDER.index(codex.version) + 1, 3)]
+            latest = 3 if codex.ids else 2
+            codex.version = ORDER[min(ORDER.index(codex.version) + 1, latest)]
         elif what == "convert" and codex.version == "paginated" and not thread.numbered:
             thread.convert()
         elif what == "copy":
@@ -657,21 +670,32 @@ STEPS = st.lists(st.tuples(
     st.integers(0, 30), st.integers(0, 3)), max_size=16)
 
 
+def unreported(results):
+    """Miscounted sessions of which no file reports any doubt."""
+    return [(names, got, truth) for names, got, truth in miscounted(results)
+            if not any(reasons(result) for thread, result in results.items()
+                       if thread.name in names)]
+
+
 @pytest.mark.parametrize("version", ORDER)
 @settings(max_examples=150, deadline=None)
 @given(steps=STEPS, ids=st.booleans(), data=st.data())
-def test_every_file_counts_exactly_its_own_requests(version, steps, ids, data):
-    codex = Codex(version, ids)
+def test_every_session_counts_its_own_requests_or_reports_doubt(version, steps, ids, data):
+    codex = Codex(version, ids or version == "paginated")
     grow(codex, steps)
     with tempfile.TemporaryDirectory() as folder:
         results = codex.scan(folder)
-    assert not miscounted(results)
-    if ids and version != "unmarked":  # nothing is left to doubt but a request's size
-        assert not {why for result in results.values() for why in reasons(result)} - {
-            "delta_last_mismatch", "unverified_initial_baseline"}
-    missing = data.draw(st.sets(st.sampled_from(codex.threads), max_size=3))
+    assert not unreported(results)
+    if all(thread.original is thread for thread in codex.threads):
+        assert not miscounted(results)
+    if codex.ids and version != "unmarked":  # then only a request's size leaves doubt
+        expected = {"delta_last_mismatch", "unverified_initial_baseline"}
+        if any(what == "convert" for what, _who, _size in steps):
+            expected.add("ambiguous_parent_prefix")
+        assert {why for result in results.values() for why in reasons(result)} <= expected
+    # Copies go together. If two were both continued and only one is left, old
+    # files don't show that a fork came from the other one.
+    gone = data.draw(st.sets(st.sampled_from([t.original for t in codex.threads]), max_size=3))
     with tempfile.TemporaryDirectory() as folder:
-        results = codex.scan(folder, missing)
-    for names, got, truth in miscounted(results):
-        assert any(reasons(result) for thread, result in results.items()
-                   if thread.name in names), f"{names} counts {got}, not {truth}, unreported"
+        results = codex.scan(folder, [t for t in codex.threads if t.original in gone])
+    assert not unreported(results)

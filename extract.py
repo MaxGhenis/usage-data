@@ -559,7 +559,7 @@ def scan_codex_file(path: str):
     own_meta, own_line, copied_from = {}, None, None
     parent_ids = set()
     foreign = []  # lines with another thread's metadata: its history was copied in
-    turns = []  # (line, turn_id, started_at)
+    turns = []  # (line, its number, turn_id, started_at)
     unreadable = []  # lines with a counter that cannot be read
     events = []
     before = line = ""
@@ -578,7 +578,7 @@ def scan_codex_file(path: str):
                     if '"token_count"' in line:
                         unreadable.append(i)
                     elif '"task_started"' in line:
-                        turns.append((i, None, None))
+                        turns.append((i, None, None, None))
                     continue
                 if not isinstance(obj, dict) or not isinstance(obj.get("payload"), dict):
                     continue
@@ -630,7 +630,8 @@ def scan_codex_file(path: str):
                         elif last is not None:
                             unreadable.append(i)  # a request, but no counter
                     elif p.get("type") == "task_started":
-                        turns.append((i, p.get("turn_id"), p.get("started_at")))
+                        turns.append((i, _int_or_none(obj.get("ordinal")),
+                                      p.get("turn_id"), p.get("started_at")))
     except OSError:
         return None
     if not events and session_id is None:
@@ -644,11 +645,15 @@ def scan_codex_file(path: str):
                         _int_or_none(history_base.get("end_ordinal_exclusive"))]
     version = _codex_version(own_meta.get("cli_version"))
     first_own = _int_or_none(own_meta.get("subagent_history_start_ordinal"))
-    # Codex can convert an older file to a numbered one. This number then marks
-    # the end of the old file, which may have lost lines, not a first own line.
-    converted = first_own is not None and version is not None and version < (0, 145)
     starts = [(i, _codex_started_here(turn_id, started_at, session_id, created_at))
-              for i, turn_id, started_at in turns]
+              for i, _number, turn_id, started_at in turns]
+    # Codex can convert an older file to a numbered one. This number then marks
+    # the end of the old file, not a first own line, and that file may have lost
+    # lines. An older version or an own turn before the number gives it away.
+    converted = first_own is not None and (
+        version is not None and version < (0, 145)
+        or any(here and number is not None and number < first_own
+               for (_i, here), (_i, number, _id, _at) in zip(starts, turns)))
     has_older_turns = any(here is False for _line, here in starts)
     by_number = bool(history_base or first_own is not None and not converted)
     continues = bool(parent_ids or by_number)
@@ -683,7 +688,6 @@ def scan_codex_file(path: str):
             "parent_id": next(iter(_codex_parent_ids(own_meta)), copied_from),
             "parent_ids": sorted(parent_ids),
             "history_base": history_base,
-            "by_number": by_number,  # line numbers say where its own lines begin
             "continues": continues,
             # Another thread's metadata directly follows this thread's own.
             "begins_with_copy": bool(foreign) and foreign[0] == own_line + 1,
@@ -796,9 +800,8 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0):
     places = [event[5] for event in stream]
     own_from = places.index(OWN) if OWN in places else len(places)
     copied = places.count(COPIED) if continues else 0
-    parent_files = [parent for parent in parents
-                    if parent["meta"].get("session_id") == meta.get("parent_id")]
-    parent_known = bool(parent_files)
+    parent_known = any(parent["meta"].get("session_id") == meta.get("parent_id")
+                       for parent in parents)
     run, settled = 0, True
     if continues and max(copied, repeated) < own_from:
         run, settled = _codex_parent_run(stream, parents, meta)
@@ -844,11 +847,11 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0):
         delta = [max(0, t - b) for t, b in zip(total, baseline)]
         tokens = sum(_codex_vector(delta))
         doubts = set()
-        if tokens and i >= repeated and parent_known and not meta.get("by_number"):
-            # Copied counters are in the parent's file and own ones are not.
-            # Dates can say otherwise when a clock was set back.
+        if tokens and i >= repeated and parent_known and not meta.get("history_base"):
+            # Copied counters are in the parent's history and own ones are not.
+            # If not, a clock was set back or a converted file lost its start.
             in_parent = any(_same_counter(stream[i], parent["token_stream"][j])
-                            for parent in parent_files
+                            for parent in parents
                             for j in _codex_totals(parent).get(tuple(total), []))
             if in_parent != (i < inherited):
                 doubts.add("parent_disagrees")
@@ -1204,6 +1207,18 @@ def _codex_base_totals(meta, by_file, seen=()):
     return totals
 
 
+def _with_earlier_files(files, by_file):
+    """These files and the ones their ``history_base`` leads back to."""
+    found, waiting = {}, list(files)
+    while waiting:
+        result = waiting.pop(0)
+        if id(result) not in found:
+            found[id(result)] = result
+            base = result["meta"].get("history_base")
+            waiting += by_file.get(base[0], []) if base else []
+    return list(found.values())
+
+
 def reconcile_codex_results(results):
     """Reconcile every child against all available parent streams at once.
 
@@ -1223,15 +1238,16 @@ def reconcile_codex_results(results):
         # Keep their published measurements and report them as unverified.
         if result.get("token_stream") and not _from_older_scan(result):
             meta = result["meta"]
-            parents = [parent for parent_id in meta.get("parent_ids", [])
-                       for parent in by_id.get(parent_id, []) if parent is not result]
+            parents = _with_earlier_files(
+                [parent for parent_id in meta.get("parent_ids", [])
+                 for parent in by_id.get(parent_id, [])], by_file)
+            parents = [parent for parent in parents if parent is not result]
             base_totals = _codex_base_totals(meta, by_file) if meta.get("history_base") else ()
             result = _reconcile_codex_result(result, parents, base_totals, repeated)
         reconciled[label] = (path, result)
     # Indexes are only a runtime acceleration and never enter cache/output.
-    for entries in by_id.values():
-        for result in entries:
-            result.pop("_totals", None)
+    for _path, result, _repeated in files.values():
+        result.pop("_totals", None)
     return reconciled
 
 
