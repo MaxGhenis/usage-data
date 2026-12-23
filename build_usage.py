@@ -4,8 +4,8 @@
 Data source: raw Claude Code and Codex session JSONL on this machine,
 processed by extract.py (see its docstring for the accounting rules).
 Headlines: usage is dated to when each API call happened (per-event
-timestamps, UTC), codex fork/resume replays are excluded via structural
-detection (not timing heuristics), genuine codex counter resets are
+timestamps, UTC), Codex fork/spawn replays are excluded through parent
+prefix matching, inherited baselines, and structural boundaries. Counter resets are
 summed as billing epochs, Claude messages are deduplicated across
 resumed session files, and Claude cache-creation tokens are captured and
 priced. Every model is priced at its own generation's list rates
@@ -14,16 +14,13 @@ named under pricing.unpriced rather than borrowing a neighbour's price.
 A scan cache plus a one-time seed from the Logpile ledger keep
 months alive after the CLIs rotate their on-disk transcripts.
 
-Dollar figures are raw per-model token counts at public API list prices
-(standard tier; no Batch/Flex/long-context modifiers), cross-checked
-against LiteLLM's pricing table. This methodology reconciles with
-logpile's adversarially reviewed strict accounting (session_daily_
-effective). It intentionally diverges from `ccusage monthly` on Codex:
-ccusage-class same-second replay detection both counts inherited fork
-history that spans multiple wall-clock seconds and discards usage after
-genuine cumulative-counter resets (see RECONCILIATION.md).
+Dollar figures use public API list prices (standard tier; no Batch/Flex
+modifiers). Codex events use the rate for their UTC date and a per-request
+long-context premium where applicable. Remaining uncertainty is published
+under accounting.codex; it never blocks the build. See RECONCILIATION.md
+for comparisons with ccusage and the retained legacy cache.
 
-Output schema (unchanged):
+Output schema (daily buckets unchanged; additive pricing/accounting metadata):
 {
   "generatedAt": ISO8601,
   "dateRange": {start, end},
@@ -33,6 +30,7 @@ Output schema (unchanged):
   "byModel": [ {client, model, priceSource, human:{tokens,cost},
                 automated:{tokens,cost}, all:{tokens,cost}} ],
   "pricing": {note, models:[...], unpriced:[{client, model, tokens}]},
+  "accounting": {codex:{unresolvedFiles, unresolvedTokens, legacyCacheOnlyTokens}},
   "leaderboards": {tokscale, straude}
 }
 """
@@ -52,6 +50,7 @@ from extract import (
     HUMAN_ORIGINS,
     LOGPILE_DB,
     N_FIELDS,
+    OPENAI_RATE_CHANGES,
     PRICING,
     connect_logpile_ro,
     cost_usd,
@@ -331,6 +330,7 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
     if not daily_usage:
         return None
 
+    generated_at = datetime.now(timezone.utc)
     by_date: dict[str, dict] = {}
     by_model: dict[tuple, dict] = {}
 
@@ -348,7 +348,15 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
             for client, models in clients.items():
                 for model, v in models.items():
                     tokens = sum(v)
-                    cost = cost_usd(model, v)
+                    cost = None
+                    if client == "codex":
+                        cost = (
+                            getattr(daily_usage, "codex_costs", {})
+                            .get(day, {}).get(group, {}).get(model)
+                        )
+                    if cost is None:
+                        # Legacy cache rows lack request context sizes.
+                        cost = cost_usd(model, v, day)
                     b = row[group][client]
                     b["tokens"] += tokens
                     b["cost"] += cost
@@ -439,7 +447,7 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
             out[g]["total"]["cost"] = round(out[g]["total"]["cost"], 2)
         return out
 
-    today = date.today()
+    today = generated_at.date()
     summary = {
         "week": window(daily_rows, today - timedelta(days=6), today),
         "month": window(daily_rows, today - timedelta(days=29), today),
@@ -487,24 +495,32 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
             **({"cacheWrite5m": v["cw5m"], "cacheWrite1h": v["cw1h"]} if "cw5m" in v else {}),
             "source": v["source"],
         }
-        for k, v in PRICING.items()
+        for k in PRICING
+        for v in [resolve_price(k, today)]
     ]
 
     return {
-        "generatedAt": datetime.now(timezone.utc).isoformat(),
+        "generatedAt": generated_at.isoformat(),
         "dateRange": {"start": start_d.isoformat(), "end": max(end_d, today).isoformat()},
         "daily": daily_rows,
         "summary": summary,
         "byModel": by_model_out,
         "pricing": {
             "note": (
-                "Costs computed from raw per-model token counts at public API "
-                "list prices (standard short-context; no Batch/Flex/long-context "
-                "modifiers), cross-checked against LiteLLM. Usage is dated to "
+                "Costs computed at public API list prices (standard tier; "
+                "no Batch/Flex modifiers). Codex events use rates for their "
+                "UTC usage date, with announced changes effective at UTC "
+                "start of day, and per-request long-context rates above "
+                "272,000 input tokens for GPT-5.4/5.5/5.6 and GPT-6 tiers "
+                "with a long-context price. GPT-5.4/5.5 follow ccusage's "
+                "per-request convention despite official full-session wording. "
+                "Legacy cache rows without request context sizes use dated "
+                "short-context rates and are reported under accounting.codex. "
+                "Usage is dated to "
                 "when each API call happened (per-message timestamps, UTC). "
-                "Codex fork/resume replays are excluded via structural "
-                "detection (forked_from_id lineage + task_started clock "
-                "agreement) and genuine counter resets are summed as billing "
+                "Codex fork/spawn replays are excluded through parent-prefix "
+                "matching, inherited baseline subtraction, and structural "
+                "task boundaries; genuine counter resets are summed as billing "
                 "epochs; Claude API requests are deduplicated across stream "
                 "snapshots and resumed sessions by (message id, request id), "
                 "keeping the most complete record; Claude cache-creation "
@@ -517,8 +533,19 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
                 "cache-write data)."
             ),
             "models": pricing_models,
+            "modelsAsOf": today.isoformat(),
+            "initialRates": {
+                model: {field: PRICING[model][field]
+                        for field in ("input", "cached", "output")}
+                for model in OPENAI_RATE_CHANGES
+            },
+            "rateChanges": OPENAI_RATE_CHANGES,
             "unpriced": unpriced,
         },
+        "accounting": getattr(daily_usage, "accounting", {
+            "codex": {"unresolvedFiles": 0, "unresolvedTokens": 0,
+                      "legacyCacheOnlyTokens": 0},
+        }),
         "leaderboards": leaderboards,
     }
 

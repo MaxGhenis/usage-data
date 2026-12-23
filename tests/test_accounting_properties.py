@@ -283,7 +283,8 @@ def test_september_2026_models_not_priced_as_legacy_opus():
 
 
 # Codex ids seen in the data through 2026-09-28 and the rates they carried
-# before the resolver change; the change must not move any of them.
+# before the resolver change. Undated callers retain these initial rates;
+# event-dated callers are covered in test_codex_pricing.py.
 CODEX_RATES_BEFORE = {
     "gpt-5": (1.25, 0.125, 10.0),
     "gpt-5.1-codex-max": (1.25, 0.125, 10.0),
@@ -302,7 +303,7 @@ CODEX_RATES_BEFORE = {
 
 
 @pytest.mark.parametrize("model,rates", sorted(CODEX_RATES_BEFORE.items()))
-def test_codex_rates_unchanged_by_resolver(model, rates):
+def test_undated_codex_callers_retain_initial_rates(model, rates):
     r = resolve_price(model)
     assert (r["input"], r["cached"], r["output"]) == rates
 
@@ -338,9 +339,7 @@ def test_date_stamped_ids_keep_their_tier(tier, stamp):
     "gpt-5.1-codex-mini",      # its own, cheaper tier; not gpt-5.1's
     "gpt-5-mini",
     "claude-opus-5-5[1m]",
-    # Seen in the data through 2026-09-28; rows pending the Codex audit.
-    "gpt-6-astra",
-    "gpt-6-sol",
+    "gpt-7-astra",            # a future generation needs its own row
     "codex-auto-review",
 ])
 def test_ids_without_their_own_row_are_unpriced(model):
@@ -363,12 +362,12 @@ def test_fast_mode_rates(model, rates):
 def test_unknown_models_are_reported_not_hidden():
     daily = {
         "2026-09-25": {
-            "human": {"codex": {"gpt-6-astra": [100, 0, 0, 900, 10]},
+            "human": {"codex": {"codex-auto-review": [100, 0, 0, 900, 10]},
                       "claude": {"claude-opus-5-5": [1, 0, 0, 0, 1]}},
             "automated": {},
         }
     }
     out = build_usage.build(daily, {}, {}, {})
     assert out["pricing"]["unpriced"] == [
-        {"client": "codex", "model": "gpt-6-astra", "tokens": 1010}
+        {"client": "codex", "model": "codex-auto-review", "tokens": 1010}
     ]
