@@ -246,8 +246,13 @@ def test_fast_mode_scanned_as_its_own_tier(tmp_path):
 # ─────────────────────────────────────────────────────────
 
 # platform.claude.com/docs/en/about-claude/pricing, model pricing table,
-# read 2026-09-29: (input, 5m write, 1h write, cache hit, output) $/MTok.
+# read 2026-12-24: (input, 5m write, 1h write, cache hit, output) $/MTok.
+# Haiku 5.5 is here at its rates for prompts of up to 100,000 tokens.
 ANTHROPIC_LIST = {
+    "claude-fable-5-2": (8.0, 10.0, 16.0, 0.20, 40.0),
+    "claude-opus-5-6": (4.0, 5.00, 8.0, 0.20, 20.0),
+    "claude-sonnet-5-6": (2.0, 2.50, 4.0, 0.10, 10.0),
+    "claude-haiku-5-5": (0.10, 0.125, 0.20, 0.01, 0.50),
     "claude-fable-5-1": (10.0, 12.50, 20.0, 0.25, 50.0),
     "claude-fable-5": (10.0, 12.50, 20.0, 1.00, 50.0),
     "claude-opus-5-5": (4.0, 5.00, 8.0, 0.20, 20.0),
@@ -258,7 +263,7 @@ ANTHROPIC_LIST = {
     "claude-opus-4-5-20251101": (5.0, 6.25, 10.0, 0.50, 25.0),
     "claude-opus-4-1-20250805": (15.0, 18.75, 30.0, 1.50, 75.0),
     "claude-opus-4-20250514": (15.0, 18.75, 30.0, 1.50, 75.0),
-    "claude-sonnet-5-5": (2.0, 2.50, 4.0, 0.20, 10.0),
+    "claude-sonnet-5-5": (2.0, 2.50, 4.0, 0.10, 10.0),
     "claude-sonnet-5": (2.0, 2.50, 4.0, 0.20, 10.0),
     "claude-sonnet-4-6": (3.0, 3.75, 6.0, 0.30, 15.0),
     "claude-sonnet-4-5-20250929": (3.0, 3.75, 6.0, 0.30, 15.0),
@@ -269,8 +274,20 @@ ANTHROPIC_LIST = {
 
 @pytest.mark.parametrize("model,rates", sorted(ANTHROPIC_LIST.items()))
 def test_anthropic_rates_match_list(model, rates):
-    r = resolve_price(model)
+    r = resolve_price(model, "2026-12-24")
     assert (r["input"], r["cw5m"], r["cw1h"], r["cached"], r["output"]) == rates
+
+
+def test_sonnet_5_5_cache_reads_follow_the_october_cut():
+    # Anthropic release notes, October 7, 2026: "from $0.20 USD to $0.10 USD
+    # per million tokens"; "Cache writes and all other prices are unchanged."
+    before = resolve_price("claude-sonnet-5-5", "2026-10-06")
+    after = resolve_price("claude-sonnet-5-5", "2026-10-07")
+    assert (before["cached"], after["cached"]) == (0.20, 0.10)
+    assert {**before, "cached": 0} == {**after, "cached": 0}
+    million_reads = [0, 0, 0, 1_000_000, 0]
+    assert cost_usd("claude-sonnet-5-5", million_reads, "2026-10-06") == pytest.approx(0.20)
+    assert cost_usd("claude-sonnet-5-5", million_reads, "2026-10-07") == pytest.approx(0.10)
 
 
 def test_september_2026_models_not_priced_as_legacy_opus():
@@ -347,6 +364,8 @@ def test_ids_without_their_own_row_are_unpriced(model):
 
 
 @pytest.mark.parametrize("model,rates", [
+    ("claude-fable-5-2-fast", (16.0, 20.0, 32.0, 0.40, 80.0)),
+    ("claude-opus-5-6-fast", (8.0, 10.0, 16.0, 0.40, 40.0)),
     ("claude-opus-5-5-fast", (8.0, 10.0, 16.0, 0.40, 40.0)),
     ("claude-opus-5-fast", (10.0, 12.50, 20.0, 1.00, 50.0)),
     ("claude-opus-4-8-fast", (10.0, 12.50, 20.0, 1.00, 50.0)),
