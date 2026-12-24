@@ -49,7 +49,7 @@ def test_share_is_what_only_the_lane_folders_hold(home):
 
 def test_report_changes_nothing(home, tmp_path, monkeypatch, capsys):
     con = extract._cache_conn()
-    extract._scan_with_cache(con, "codex", [], extract.scan_codex_file, workers=1)
+    extract._scan_with_cache(con, "codex", [], extract.scan_codex_file, workers=1, may_open=set())
     con.close()
     monkeypatch.setattr(build_usage, "main", lambda: pytest.fail("built usage.json"))
     monkeypatch.setattr("socket.socket", lambda *a, **k: pytest.fail("used the network"))

@@ -1054,7 +1054,7 @@ def _list_files(roots):
     return out
 
 
-def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, closed=None):
+def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open, closed=None):
     """Return {path: result} for all files, using and refreshing the cache.
 
     A cache row hits only when size, mtime, AND algo version all match, so
@@ -1062,9 +1062,9 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, closed=None
     keep serving whatever algo version they were last scanned with (best
     available — their bytes are gone).
 
-    A new or changed file that may not be opened (access.py) is treated like
-    a rotated one: its last result stays, if there is one. ``closed``, a set,
-    collects these files.
+    ``may_open`` holds the paths that access.py lets us open. Any other file
+    keeps its last result, if there is one, and once it has changed it's
+    treated like a rotated one. ``closed``, a set, collects those on disk.
     """
     cached = {
         p: (sz, mt, res, a)
@@ -1081,6 +1081,8 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, closed=None
             st = os.stat(p)
         except OSError:
             continue
+        if closed is not None and p not in may_open:
+            closed.add(p)
         hit = cached.get(p)
         if (
             hit
@@ -1090,16 +1092,10 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, closed=None
         ):
             results[p] = json.loads(hit[2])
             results[p]["_cache"] = {"algo": hit[3], "present": True}
-        else:
+        elif p in may_open:
             todo.append((p, st.st_size, st.st_mtime))
-
-    if todo:
-        may_open = set(openable(t[0] for t in todo))
-        off_limits = {t[0] for t in todo} - may_open
-        on_disk -= off_limits
-        if closed is not None:
-            closed |= off_limits
-        todo = [t for t in todo if t[0] in may_open]
+        else:
+            on_disk.discard(p)
 
     if todo:
         with ProcessPoolExecutor(max_workers=workers) as ex:
@@ -1493,23 +1489,34 @@ def aggregate_codex(results, daily, origin_map):
     return reconciled
 
 
-def extract_daily(workers: int = 8):
-    """Full extraction, always publishable with additive accounting metadata."""
+def session_files():
+    """{client: paths} of every session file that holds usage."""
+    return {"codex": _list_files(CODEX_ROOTS), "claude": _list_files([CLAUDE_ROOT])}
+
+
+def extract_daily(workers: int = 8, files=None, may_open=None):
+    """Full extraction, always publishable with additive accounting metadata.
+
+    A caller that has listed the files and asked access.py passes both answers.
+    """
+    files = files or session_files()
+    if may_open is None:
+        may_open = set(openable(files["codex"] + files["claude"]))
     con = _cache_conn()
     origin_map = load_origin_map(con)
     daily = DailyUsage()
     closed = {"codex": set(), "claude": set()}
     codex_results = _scan_with_cache(
-        con, "codex", _list_files(CODEX_ROOTS), scan_codex_file, workers,
-        algo=CODEX_SCAN_ALGO, closed=closed["codex"],
+        con, "codex", files["codex"], scan_codex_file, workers,
+        algo=CODEX_SCAN_ALGO, may_open=may_open, closed=closed["codex"],
     )
     aggregate_codex(codex_results, daily, origin_map)
     claude_results = _scan_with_cache(
-        con, "claudecode", _list_files([CLAUDE_ROOT]), scan_claude_file, workers,
-        algo=CLAUDE_SCAN_ALGO, closed=closed["claude"],
+        con, "claudecode", files["claude"], scan_claude_file, workers,
+        algo=CLAUDE_SCAN_ALGO, may_open=may_open, closed=closed["claude"],
     )
-    for client, files in closed.items():
-        daily.accounting[client]["closedFiles"] = len(files)
+    for client, paths in closed.items():
+        daily.accounting[client]["closedFiles"] = len(paths)
     aggregate_claude(
         dedupe_claude_rows(claude_results, lambda p: _claude_origin(p, origin_map)),
         daily,

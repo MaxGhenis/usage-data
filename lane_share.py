@@ -28,10 +28,13 @@ from contextlib import closing
 from pathlib import Path
 
 import extract
+from access import openable
 
 
 def scan(workers=8):
     """{path: result} for every Codex session file, leaving the cache as it is."""
+    files = extract.session_files()["codex"]
+    may_open = set(openable(files))
     with tempfile.TemporaryDirectory() as folder:
         cache, extract.CACHE_DB = extract.CACHE_DB, Path(folder) / "scan-cache.sqlite"
         try:
@@ -41,8 +44,8 @@ def scan(workers=8):
                     saved.backup(copy)
             with closing(extract._cache_conn()) as con:
                 return extract._scan_with_cache(
-                    con, "codex", extract._list_files(extract.CODEX_ROOTS),
-                    extract.scan_codex_file, workers, algo=extract.CODEX_SCAN_ALGO)
+                    con, "codex", files, extract.scan_codex_file, workers,
+                    algo=extract.CODEX_SCAN_ALGO, may_open=may_open)
         finally:
             extract.CACHE_DB = cache
 

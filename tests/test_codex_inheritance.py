@@ -211,7 +211,8 @@ def test_cache_only_old_algorithm_is_preserved(tmp_path, monkeypatch):
     con.execute("INSERT INTO files VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (str(tmp_path / "gone.jsonl"), "gone", "codex", 10, 1, 0, json.dumps(result), 1))
     con.commit()
-    results = extract._scan_with_cache(con, "codex", [], extract.scan_codex_file, algo=extract.CODEX_SCAN_ALGO)
+    results = extract._scan_with_cache(
+        con, "codex", [], extract.scan_codex_file, algo=extract.CODEX_SCAN_ALGO, may_open=set())
     daily = extract.DailyUsage()
     extract.aggregate_codex(results, daily, {})
     assert total_daily(daily) == [10, 0, 0, 20, 3]
@@ -237,7 +238,7 @@ def test_cached_child_reconciles_when_parent_appears_without_child_rescan(tmp_pa
     def must_not_scan(path):
         pytest.fail(f"unchanged child was rescanned: {path}")
 
-    cached = extract._scan_with_cache(con, "codex", [str(child_path)], must_not_scan,
+    cached = extract._scan_with_cache(con, "codex", [str(child_path)], must_not_scan, may_open={str(child_path)},
                                       algo=extract.CODEX_SCAN_ALGO)
     assert summed(extract.reconcile_codex_results(cached)["child"][1]) == [50, 0, 0, 100, 15]
     parent = scan(tmp_path / "parent.jsonl", [metadata("parent"), context(),

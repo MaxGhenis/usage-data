@@ -58,6 +58,7 @@ from extract import (
     cost_usd,
     extract_daily,
     resolve_price,
+    session_files,
 )
 
 USERNAME = "maxghenis"
@@ -82,7 +83,41 @@ def _bucket():
 _CLAUDE_SKIP_DISPLAY = {"/clear", "/compact", "exit", "exit0", "exit1"}
 
 
-def parse_real_user_prompts():
+def prompt_files():
+    """(Claude's prompt history, Claude session files, Codex session files)."""
+    history = Path.home() / ".claude" / "history.jsonl"
+    claude = glob.glob(
+        str(Path.home() / ".claude" / "projects" / "**" / "*.jsonl"),
+        recursive=True,
+    )
+    codex = sorted(
+        glob.glob(
+            str(Path.home() / ".codex" / "sessions" / "**" / "*.jsonl"),
+            recursive=True,
+        )
+    ) + sorted(
+        glob.glob(str(Path.home() / ".codex" / "archived_sessions" / "*.jsonl"))
+    )
+    return [str(history)] if history.exists() else [], claude, codex
+
+
+def read_sessions(workers=8):
+    """(usage by day, prompts by date), asking access.py once about every file.
+
+    If every file is closed, the rules have most likely failed. Publishing
+    would then set all prompts to zero, so this stops instead.
+    """
+    files, prompts = session_files(), prompt_files()
+    asked = list(dict.fromkeys(path for paths in (*files.values(), *prompts) for path in paths))
+    may_open = set(openable(asked))
+    if asked and not may_open:
+        raise RuntimeError("every session file is closed, so nothing is published")
+    daily = extract_daily(workers, files, may_open)
+    daily.accounting["claude"]["closedFiles"] += len(set(prompts[0]) - may_open)
+    return daily, parse_real_user_prompts(prompts, may_open)
+
+
+def parse_real_user_prompts(files=None, may_open=None):
     """Walk Claude Code + Codex sources for real user-typed prompts.
 
     Returns {date: {"claude": int, "codex": int}}.
@@ -90,14 +125,19 @@ def parse_real_user_prompts():
     Claude: union (max per day) of ~/.claude/history.jsonl and the
     per-project session files. Codex: user_message events in session JSONL,
     skipping automated exec / subagent sessions.
+
+    A caller that has listed the files and asked access.py passes both answers.
     """
+    files = files or prompt_files()
+    if may_open is None:
+        may_open = set(openable(path for paths in files for path in paths))
+    history, cc_files, cx_files = ([p for p in paths if p in may_open] for paths in files)
     daily = defaultdict(lambda: {"claude": 0, "codex": 0})
 
     cc_per_day_history: dict[str, int] = defaultdict(int)
     cc_per_day_projects: dict[str, int] = defaultdict(int)
 
-    history_path = Path.home() / ".claude" / "history.jsonl"
-    for fp in openable([history_path]):
+    for fp in history:
         try:
             with open(fp, encoding="utf-8", errors="replace") as f:
                 for line in f:
@@ -119,11 +159,7 @@ def parse_real_user_prompts():
         except OSError:
             pass
 
-    cc_files = glob.glob(
-        str(Path.home() / ".claude" / "projects" / "**" / "*.jsonl"),
-        recursive=True,
-    )
-    for fp in openable(cc_files):
+    for fp in cc_files:
         try:
             with open(fp, encoding="utf-8", errors="replace") as f:
                 for line in f:
@@ -162,15 +198,7 @@ def parse_real_user_prompts():
             cc_per_day_history.get(day, 0), cc_per_day_projects.get(day, 0)
         )
 
-    cx_files = sorted(
-        glob.glob(
-            str(Path.home() / ".codex" / "sessions" / "**" / "*.jsonl"),
-            recursive=True,
-        )
-    ) + sorted(
-        glob.glob(str(Path.home() / ".codex" / "archived_sessions" / "*.jsonl"))
-    )
-    for fp in openable(cx_files):
+    for fp in cx_files:
         try:
             with open(fp, encoding="utf-8", errors="replace") as f:
                 lines = f.readlines()
@@ -534,8 +562,8 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
                 "predates on-disk transcript retention and is seeded from the "
                 "Logpile session ledger (session-start-day attribution, no "
                 "cache-write data). Some session files may not be opened by "
-                "scripts, so usage in them can be missing; closedFiles under "
-                "accounting says how many."
+                "scripts, so new usage and prompts in them are missing; "
+                "closedFiles under accounting says how many."
             ),
             "models": pricing_models,
             "modelsAsOf": today.isoformat(),
@@ -557,12 +585,10 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
 
 
 def main():
-    print("Extracting daily usage from session JSONL (cached scan)...")
-    daily_usage = extract_daily()
+    print("Reading usage and real user prompts from session JSONL...")
+    daily_usage, prompts_by_date = read_sessions()
     print("Reading message counts from logpile.db...")
     msgs_by_day = read_msgs_by_day()
-    print("Parsing JSONL for real user prompts...")
-    prompts_by_date = parse_real_user_prompts()
     print("Fetching leaderboards...")
     leaderboards = fetch_leaderboards()
     output = build(daily_usage, msgs_by_day, prompts_by_date, leaderboards)

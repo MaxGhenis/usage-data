@@ -59,11 +59,15 @@ content, no file paths, no project names.
   from files no longer on disk, or closed to scripts, whose earlier result is
   still used.
 - **Some session files stay closed.** The machine keeps a list of session
-  files that no script may open, and new or changed files are checked against
-  it first (`access.py`). `closedFiles`, under `accounting.codex` and
-  `accounting.claude`, says how many were left closed. An earlier result of
-  such a file is still used if there is one. Otherwise its usage is missing
-  from the totals, so they are too low.
+  files that no script may open. Each script asks about every file at once
+  (`access.py`) before it opens any. `closedFiles`, under `accounting.codex`
+  and `accounting.claude`, counts the closed files that are on disk. Claude's
+  prompt history counts as one of them if it's closed.
+  - **Tokens:** a result from an earlier scan is still used. Anything newer is
+    missing, so the totals can be too low.
+  - **Prompts:** they are counted anew on every run, so a closed session's
+    prompts drop out, earlier ones included. Claude's prompt history can still
+    hold them.
 - **Claude requests deduplicated globally** by `(message.id, requestId)`,
   keeping the **most complete** record (largest token total): subagent
   transcripts stream several usage snapshots per request (the first is a
@@ -203,8 +207,11 @@ per model, so they don't describe the figures published now.
 
 ## Files that stay closed
 
-The scripts need a file `local_rules.py` next to them and stop without it. Git
-ignores it, because it belongs to one machine. `access.py` describes it.
+The scripts need a file `local_rules.py` next to them. Git ignores it, because
+it belongs to one machine. `access.py` describes it. If it's missing or fails,
+the scripts stop before they open any session file, and `usage.json` stays as it
+was. A refresh also stops if every file is closed, because that most likely
+means the rules can't be trusted.
 
 ## Tests
 
@@ -221,8 +228,8 @@ uv run --no-project --with pytest --with hypothesis python -m pytest -q
 - `tests/test_codex_pricing.py`: every OpenAI rate, its dates, and long
   requests.
 - `tests/test_lane_share.py`: the lane report, and that it changes nothing.
-- `tests/test_access.py`: closed files are never opened, are reported, and keep
-  an earlier result; without a rules file nothing is opened.
+- `tests/test_access.py`: closed files are never opened, are counted, and keep
+  an earlier result; without rules that work, nothing is opened or written.
 - `tests/test_accounting_properties.py`: every billed Claude request is
   counted exactly once at its billed vector, per-day totals equal the sum
   over unique requests, the result is independent of file order, and no model

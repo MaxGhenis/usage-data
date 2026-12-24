@@ -3,6 +3,7 @@
 import builtins
 import json
 import os
+import traceback
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ import pytest
 import access
 import build_usage
 import extract
+import lane_share
 from codex_sessions import Codex
 
 CLOSE = "def closed(paths):\n    return {p for p in paths if '/closed' in p}\n"
@@ -74,8 +76,7 @@ def test_closed_files_are_never_opened_and_are_reported(home, opened, rules):
     opened.clear()
     rules.write_text(CLOSE)
 
-    daily = extract.extract_daily(workers=1)
-    build_usage.parse_real_user_prompts()
+    daily, _prompts = build_usage.read_sessions(workers=1)
 
     assert opened and not [path for path in opened if "closed" in path]
     assert [daily.accounting[client]["closedFiles"] for client in ("codex", "claude")] == [1, 1]
@@ -106,29 +107,79 @@ def test_an_earlier_result_stays_when_a_file_is_closed_later(home, opened, rules
 
 
 def test_prompts_leave_closed_files_out(home, rules):
-    assert build_usage.parse_real_user_prompts()["2026-10-01"]["claude"] == 2
+    assert build_usage.read_sessions(workers=1)[1]["2026-10-01"]["claude"] == 2
     rules.write_text(CLOSE)
-    assert build_usage.parse_real_user_prompts()["2026-10-01"]["claude"] == 1
+    daily, prompts = build_usage.read_sessions(workers=1)
+    assert prompts["2026-10-01"]["claude"] == 1
+    # Nothing on disk changed, and the count still shows what is missing.
+    assert [daily.accounting[client]["closedFiles"] for client in ("codex", "claude")] == [1, 1]
 
 
-@pytest.mark.parametrize("text", [
-    None,                                                 # no rules file
-    "def closed(paths):\n    raise RuntimeError\n",
-    "def closed(paths):\n    return None\n",
-    "def closed(paths):\n    return {'/somewhere/else'}\n",
-    "",
-])
-def test_any_doubt_about_the_rules_opens_nothing(home, opened, rules, text):
+def test_a_closed_prompt_history_is_counted(home, opened, rules):
+    (home / ".claude/history.jsonl").write_text("{}\n")
+    rules.write_text("def closed(paths):\n    return {p for p in paths if p.endswith('history.jsonl')}\n")
+    daily, _prompts = build_usage.read_sessions(workers=1)
+    assert daily.accounting["claude"]["closedFiles"] == 1
+    assert ".claude/history.jsonl" not in opened
+
+
+BROKEN = {
+    "missing": None,
+    "empty": "",
+    "not python": "def closed(paths:\n",
+    "raises": "def closed(paths):\n    raise ValueError(paths)\n",
+    "exits": "def closed(paths):\n    raise SystemExit(paths)\n",
+    "raises on Claude's files only": "def closed(paths):\n    if any('.claude' in p for p in paths):\n"
+                                     "        raise ValueError(paths)\n    return set()\n",
+    "returns nothing": "def closed(paths):\n    return None\n",
+    "returns a string": "def closed(paths):\n    return ''\n",
+    "names another file": "def closed(paths):\n    return {'/somewhere/else'}\n",
+}
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("text", BROKEN.values(), ids=BROKEN)
+def test_without_working_rules_nothing_opens_or_is_written(home, opened, rules, monkeypatch, text, warm):
+    monkeypatch.setattr(build_usage, "__file__", str(home / "build_usage.py"))
+    (home / "usage.json").write_text("the last good one")
+    if warm:                                     # every result is cached, so no scan is needed
+        extract.extract_daily(workers=1)
+        opened.clear()
     rules.unlink() if text is None else rules.write_text(text)
-    for run in (extract.extract_daily, build_usage.parse_real_user_prompts):
-        with pytest.raises(Exception):
+    runs = [build_usage.main, extract.extract_daily, build_usage.parse_real_user_prompts]
+    if text != BROKEN["raises on Claude's files only"]:
+        runs.append(lane_share.scan)             # it reads Codex files only
+    for run in runs:
+        with pytest.raises(RuntimeError) as caught:
             run()
+        shown = "".join(traceback.format_exception(caught.type, caught.value, caught.tb))
+        assert str(home) not in shown.replace(str(home / "build_usage.py"), "") and ".jsonl" not in shown
+    assert not opened
+    assert (home / "usage.json").read_text() == "the last good one"
+
+
+def test_nothing_is_published_when_every_file_is_closed(home, opened, rules):
+    rules.write_text("def closed(paths):\n    return set(paths)\n")
+    with pytest.raises(RuntimeError, match="every session file is closed"):
+        build_usage.read_sessions(workers=1)
     assert not opened
 
 
 def test_openable_keeps_the_order(rules):
     rules.write_text(CLOSE)
     assert access.openable([Path("/b"), "/closed", "/a"]) == ["/b", "/a"]
+
+
+def test_changed_rules_apply_at_once(rules):
+    for name, left in (("a", ["/b"]), ("b", ["/a"]), ("a", ["/b"])):
+        rules.write_text(f"def closed(paths):\n    return {{'/{name}'}}\n")
+        os.utime(rules, (1, 1))                  # same size, same time
+        assert access.openable(["/a", "/b"]) == left
+
+
+def test_rules_cannot_add_a_file(rules):
+    rules.write_text("def closed(paths):\n    paths.append('/extra')\n    return set()\n")
+    assert access.openable(["/first"]) == ["/first"]
 
 
 class _InProcess:

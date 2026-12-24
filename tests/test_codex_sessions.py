@@ -416,7 +416,8 @@ def test_parent_that_is_gone_but_cached_is_not_missing(codex, tmp_path, monkeypa
     def scan(files, scanner):
         con = extract._cache_conn()
         results = extract._scan_with_cache(
-            con, "codex", files, scanner, workers=1, algo=extract.CODEX_SCAN_ALGO)
+            con, "codex", files, scanner, workers=1, algo=extract.CODEX_SCAN_ALGO,
+            may_open=set(files))
         con.close()
         return {paths[path]: result
                 for path, result in extract.reconcile_codex_results(results).values()}
