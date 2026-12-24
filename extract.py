@@ -163,7 +163,7 @@ HUMAN_ORIGINS = {"human_direct", "human_delegated"}
 # write rates (1.25x / 2x input).
 # OpenAI rows: developers.openai.com/api/docs/pricing, each model's own
 # page under /api/docs/models, and /api/docs/changelog (read 2026-12-24).
-# PRICING retains launch rates for undated callers; OPENAI_RATE_CHANGES
+# PRICING retains launch rates for undated callers; RATE_CHANGES
 # supplies later standard rates at UTC start of day. GPT-5.6's launch rates,
 # with cached input at 90% off, are in openai.com/index/gpt-5-6. OpenAI bills
 # cache writes at 1.25x input from GPT-5.6 on. Codex logs them only since
@@ -248,7 +248,10 @@ _GPT_5_6_SOL_CHANGES = [
     ("2026-08-21", {"input": 4.0, "cached": 0.40, "output": 20.0}),
     ("2026-11-30", {"input": 5.0, "cached": 0.50, "output": 30.0}),
 ]
-OPENAI_RATE_CHANGES = {
+# Sonnet 5.5's cut is in Anthropic's release notes for October 7, 2026: cache
+# reads "from $0.20 USD to $0.10 USD per million tokens", nothing else.
+RATE_CHANGES = {
+    "claude-sonnet-5-5": [("2026-10-07", {"cached": 0.10})],
     "gpt-5.6-sol": _GPT_5_6_SOL_CHANGES,
     "gpt-5.6": _GPT_5_6_SOL_CHANGES,
     "gpt-5.6-terra": [("2026-07-30", {"input": 2.0, "cached": 0.20, "output": 12.0})],
@@ -301,7 +304,7 @@ def resolve_price(
 
     Unknown ids — including a new version of a known family — return the
     "unpriced" sentinel rather than a neighbouring tier's rates. An event
-    date selects historical OpenAI rates; omitting it preserves launch
+    date selects the rates of that day; omitting it preserves launch
     rates for old callers. Long-context eligibility uses one request's
     total input (including cache hits), never a daily/cumulative sum.
 
@@ -322,7 +325,7 @@ def resolve_price(
         rates = PRICING[best]
         day = _pricing_day(usage_date)
         if day:
-            for effective_from, changed_rates in OPENAI_RATE_CHANGES.get(best, []):
+            for effective_from, changed_rates in RATE_CHANGES.get(best, []):
                 if day >= effective_from:
                     rates = {**rates, **changed_rates}
         if (

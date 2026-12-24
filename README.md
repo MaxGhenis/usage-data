@@ -85,7 +85,10 @@ content, no file paths, no project names.
   `codex-auto-review` stays there: OpenAI lists no price for it.
   - **Claude** rates come from
     [Anthropic's pricing page](https://platform.claude.com/docs/en/about-claude/pricing).
-    Each model has one rate for all dates, and fast mode has its own rows.
+    Fast mode has its own rows. Each model has one rate for all dates,
+    except that cache reads on Sonnet 5.5 cost $0.20 per million tokens until
+    October 7, 2026 and $0.10 from then on
+    ([release notes](https://platform.claude.com/docs/en/release-notes/overview)).
     Only Haiku 5.5 charges more for long prompts: five times as much for a
     request over 100,000 input tokens. Claude usage is kept per day, without
     request sizes, so Haiku 5.5 is priced at its lower rates and its cost
