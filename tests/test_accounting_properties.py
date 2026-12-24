@@ -378,6 +378,70 @@ def test_fast_mode_rates(model, rates):
     assert (r["input"], r["cw5m"], r["cw1h"], r["cached"], r["output"]) == rates
 
 
+def test_haiku_5_5_costs_more_for_a_prompt_over_100_000_tokens():
+    def rates(size):
+        r = resolve_price("claude-haiku-5-5", "2026-12-24", size)
+        return r["input"], r["cw5m"], r["cw1h"], r["cached"], r["output"]
+
+    assert rates(None) == rates(100_000) == (0.10, 0.125, 0.20, 0.01, 0.50)
+    assert rates(100_001) == (0.50, 0.625, 1.0, 0.05, 2.50)
+    # Other Claude models cost the same at any length.
+    assert resolve_price("claude-opus-5-6", "2026-12-24", 900_000) == \
+        resolve_price("claude-opus-5-6", "2026-12-24")
+
+
+def _claude_day(requests, tmp_path, day="2026-12-01"):
+    """{(model, origin): cost} published for made-up requests of one day."""
+    results = {}
+    for origin in ("human", "automated"):
+        path = tmp_path / f"{origin}.jsonl"
+        path.write_text("\n".join(
+            _record(day, model, f"msg_{i}", f"req_{i}", v)
+            for i, (o, model, v) in enumerate(requests) if o == origin) + "\n")
+        results[str(path)] = scan_claude_file(str(path))
+    picked = extract.dedupe_claude_rows(results, lambda p: Path(p).stem)
+    daily = extract.DailyUsage()
+    extract.aggregate_claude(picked, daily)
+    return daily
+
+
+@settings(max_examples=60, deadline=None)
+@given(requests=st.lists(st.tuples(
+    st.sampled_from(["human", "automated"]),
+    st.sampled_from(["claude-haiku-5-5", "claude-opus-5-6"]),
+    st.lists(st.integers(0, 60_000), min_size=5, max_size=5),
+), min_size=1, max_size=12))
+def test_published_claude_cost_prices_each_request_by_its_own_length(requests):
+    with tempfile.TemporaryDirectory() as tmp:
+        daily = _claude_day(requests, Path(tmp))
+    expected = defaultdict(float)
+    for origin, model, v in requests:
+        # Prompt length counts cache reads and writes, but not output.
+        long = model == "claude-haiku-5-5" and sum(v[:4]) > 100_000
+        rates = ((0.5, 0.625, 1.0, 0.05, 2.5) if long
+                 else (0.1, 0.125, 0.2, 0.01, 0.5) if model == "claude-haiku-5-5"
+                 else (4.0, 5.0, 8.0, 0.2, 20.0))
+        expected[(model, origin)] += sum(n * r for n, r in zip(v, rates)) / 1e6
+    out = build_usage.build(daily, {}, {}, {})
+    rows = {m["model"]: m for m in out["byModel"]}
+    for (model, origin), cost in expected.items():
+        assert rows[model][origin]["cost"] == pytest.approx(cost, abs=0.0051)
+
+
+def test_a_day_taken_from_the_ledger_drops_the_scanned_surcharge(tmp_path, monkeypatch):
+    day = "2026-07-01"
+    daily = _claude_day([("human", "claude-haiku-5-5", [200_000, 0, 0, 0, 0])], tmp_path, day)
+    assert daily.claude_surcharges[day]["human"]["claude-haiku-5-5"] == pytest.approx(0.08)
+    seed = tmp_path / "seed.json"
+    seed.write_text(json.dumps({"daily": {day: {"claude-opus-4-8": {
+        "human": [1_000_000, 0, 0, 0]}}}}))
+    monkeypatch.setattr(extract, "SEED_PATH", seed)
+    extract._merge_seed(daily)
+    out = build_usage.build(daily, {}, {}, {})
+    row = next(d for d in out["daily"] if d["date"] == day)
+    assert row["human"]["claude"]["cost"] == 5.0
+
+
 def test_unknown_models_are_reported_not_hidden():
     daily = {
         "2026-09-25": {

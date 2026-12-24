@@ -80,7 +80,7 @@ import sqlite3
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from datetime import date, datetime, timezone
-from functools import cmp_to_key
+from functools import cmp_to_key, lru_cache
 from pathlib import Path
 
 from access import openable
@@ -155,12 +155,11 @@ HUMAN_ORIGINS = {"human_direct", "human_delegated"}
 # Pricing — public API list prices, $ per 1M tokens.
 # Anthropic rows: platform.claude.com/docs/en/about-claude/pricing
 # (model pricing table, read 2026-12-24). Claude 4.6+ bill the full 1M
-# context at these rates, except Haiku 5.5: a request whose prompt is over
-# 100,000 tokens costs five times its row here. Claude usage is kept per
-# day, without request sizes, so Haiku 5.5 is a lower bound. "cached" is the
-# cache-hit rate — 0.1x input, except 0.05x on Opus 5.5 and 5.6 and
-# Sonnet 5.6, and 0.025x on Fable 5.1 and 5.2; cw5m/cw1h are prompt-cache
-# write rates (1.25x / 2x input).
+# context at these rates, except Haiku 5.5, whose rates for long prompts are
+# in LONG_PROMPT_RATES. "cached" is the cache-hit rate — 0.1x input, except
+# 0.05x on Opus 5.5 and 5.6, Sonnet 5.6, and Sonnet 5.5 since October 7,
+# 2026, and 0.025x on Fable 5.1 and 5.2; cw5m/cw1h are prompt-cache write
+# rates (1.25x / 2x input).
 # OpenAI rows: developers.openai.com/api/docs/pricing, each model's own
 # page under /api/docs/models, and /api/docs/changelog (read 2026-12-24).
 # PRICING retains launch rates for undated callers; RATE_CHANGES
@@ -258,6 +257,13 @@ RATE_CHANGES = {
     "gpt-5.6-luna": [("2026-07-30", {"input": 0.2, "cached": 0.02, "output": 1.2})],
 }
 
+# Claude rates for a request whose prompt (input, cache reads and cache
+# writes) is longer than the limit: {tier: (limit, rates)}.
+LONG_PROMPT_RATES = {
+    "claude-haiku-5-5": (100_000, {"input": 0.5, "cached": 0.05, "output": 2.5,
+                                   "cw5m": 0.625, "cw1h": 1.0}),
+}
+
 LONG_CONTEXT_INPUT_THRESHOLD = 272_000
 _LONG_CONTEXT_TIERS = {
     "gpt-5.4", "gpt-5.5", "gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra",
@@ -295,6 +301,15 @@ def _pricing_day(usage_date: str | date | datetime | None) -> str | None:
     return ts.astimezone(timezone.utc).date().isoformat()
 
 
+@lru_cache(maxsize=None)
+def _price_tier(model: str) -> str | None:
+    """Most specific PRICING key that is the id up to a tier suffix."""
+    m = (model or "").lower()
+    tiers = [tier for tier in PRICING
+             if m.startswith(tier) and _TIER_SUFFIX.fullmatch(m[len(tier):])]
+    return max(tiers, key=len, default=None)
+
+
 def resolve_price(
     model: str,
     usage_date: str | date | datetime | None = None,
@@ -312,15 +327,7 @@ def resolve_price(
     The GPT-5.4 and GPT-5.5 model pages still say "for the full session";
     the price page, which lists both models, is followed here.
     """
-    m = (model or "").lower()
-    best = None
-    for tier in PRICING:
-        if (
-            m.startswith(tier)
-            and _TIER_SUFFIX.fullmatch(m[len(tier):])
-            and (best is None or len(tier) > len(best))
-        ):
-            best = tier
+    best = _price_tier(model)
     if best:
         rates = PRICING[best]
         day = _pricing_day(usage_date)
@@ -339,6 +346,9 @@ def resolve_price(
                 "cached": rates["cached"] * 2,
                 "output": rates["output"] * 1.5,
             }
+        limit, long_rates = LONG_PROMPT_RATES.get(best, (None, None))
+        if limit and request_input_tokens is not None and request_input_tokens > limit:
+            rates = {**rates, **long_rates}
         return rates
     return _UNPRICED
 
@@ -1443,8 +1453,16 @@ def dedupe_claude_rows(claude_results, origin_for_path):
 
 
 def aggregate_claude(picked, daily):
-    """Add each deduplicated request's vector to daily[day][origin]['claude']."""
+    """Add each deduplicated request's vector to daily[day][origin]['claude'].
+
+    A day's vector no longer shows how long each prompt was, so what a long
+    prompt costs on top of the ordinary rates is added up here.
+    """
+    surcharges = getattr(daily, "claude_surcharges", None)
     for day, origin, model, v in picked.values():
+        if surcharges is not None and _price_tier(model) in LONG_PROMPT_RATES:
+            surcharges[day][origin][model] += (
+                cost_usd(model, v, day, sum(v[:4])) - cost_usd(model, v, day))
         b = daily[day][origin]["claude"][model]
         for i in range(N_FIELDS):
             b[i] += v[i]
@@ -1462,6 +1480,7 @@ class DailyUsage(defaultdict):
     def __init__(self, *args, **kwargs):
         super().__init__(_new_day, *args, **kwargs)
         self.codex_costs = defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
+        self.claude_surcharges = defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
         self.accounting = {"codex": {"unresolvedFiles": 0, "unresolvedTokens": 0,
                                      "legacyCacheOnlyTokens": 0, "closedFiles": 0},
                            "claude": {"closedFiles": 0}}
@@ -1578,5 +1597,7 @@ def _merge_seed(daily):
         if seed_total > scanned_total:
             for o in ("human", "automated"):
                 daily[day][o]["claude"].clear()
+            # The ledger's day has no request sizes.
+            getattr(daily, "claude_surcharges", {}).pop(day, None)
             for (origin, model), v in seed_cells.items():
                 daily[day][origin]["claude"][model] = v

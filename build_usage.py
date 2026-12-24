@@ -395,6 +395,11 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
                     if cost is None:
                         # Legacy cache rows lack request context sizes.
                         cost = cost_usd(model, v, day)
+                    if client == "claude":
+                        cost += (
+                            getattr(daily_usage, "claude_surcharges", {})
+                            .get(day, {}).get(group, {}).get(model, 0.0)
+                        )
                     b = row[group][client]
                     b["tokens"] += tokens
                     b["cost"] += cost
@@ -550,9 +555,8 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
                 "UTC date, with announced changes effective at UTC start of "
                 "day. Codex requests also use OpenAI's long-context rates for each "
                 "request above 272,000 input tokens on GPT-5.4/5.5/5.6 and "
-                "GPT-6 to 6.3 tiers. Claude Haiku 5.5 is priced at its rates "
-                "for prompts of up to 100,000 tokens, which is too low for "
-                "longer ones. Codex cache writes are priced as plain input. "
+                "GPT-6 to 6.3 tiers. Claude Haiku 5.5 requests with more than "
+                "100,000 input tokens use its higher rates for long prompts. Codex cache writes are priced as plain input. "
                 "Legacy cache rows without request context sizes use dated "
                 "short-context rates and are reported under accounting.codex. "
                 "Usage is dated to "
