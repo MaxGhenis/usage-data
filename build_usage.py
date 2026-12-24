@@ -30,7 +30,8 @@ Output schema (daily buckets unchanged; additive pricing/accounting metadata):
   "byModel": [ {client, model, priceSource, human:{tokens,cost},
                 automated:{tokens,cost}, all:{tokens,cost}} ],
   "pricing": {note, models:[...], unpriced:[{client, model, tokens}]},
-  "accounting": {codex:{unresolvedFiles, unresolvedTokens, legacyCacheOnlyTokens}},
+  "accounting": {codex:{unresolvedFiles, unresolvedTokens, legacyCacheOnlyTokens,
+                        closedFiles}, claude:{closedFiles}},
   "leaderboards": {tokscale, straude}
 }
 """
@@ -46,6 +47,7 @@ from datetime import datetime, date, timedelta, timezone
 from pathlib import Path
 from collections import defaultdict
 
+from access import openable
 from extract import (
     HUMAN_ORIGINS,
     LOGPILE_DB,
@@ -95,32 +97,33 @@ def parse_real_user_prompts():
     cc_per_day_projects: dict[str, int] = defaultdict(int)
 
     history_path = Path.home() / ".claude" / "history.jsonl"
-    try:
-        with open(history_path, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                display = (obj.get("display") or "").strip()
-                if not display or display in _CLAUDE_SKIP_DISPLAY:
-                    continue
-                ts_ms = obj.get("timestamp", 0)
-                try:
-                    d = datetime.fromtimestamp(ts_ms / 1000).date()
-                except Exception:
-                    continue
-                cc_per_day_history[d.isoformat()] += 1
-    except OSError:
-        pass
+    for fp in openable([history_path]):
+        try:
+            with open(fp, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    display = (obj.get("display") or "").strip()
+                    if not display or display in _CLAUDE_SKIP_DISPLAY:
+                        continue
+                    ts_ms = obj.get("timestamp", 0)
+                    try:
+                        d = datetime.fromtimestamp(ts_ms / 1000).date()
+                    except Exception:
+                        continue
+                    cc_per_day_history[d.isoformat()] += 1
+        except OSError:
+            pass
 
     cc_files = glob.glob(
         str(Path.home() / ".claude" / "projects" / "**" / "*.jsonl"),
         recursive=True,
     )
-    for fp in cc_files:
+    for fp in openable(cc_files):
         try:
             with open(fp, encoding="utf-8", errors="replace") as f:
                 for line in f:
@@ -167,7 +170,7 @@ def parse_real_user_prompts():
     ) + sorted(
         glob.glob(str(Path.home() / ".codex" / "archived_sessions" / "*.jsonl"))
     )
-    for fp in cx_files:
+    for fp in openable(cx_files):
         try:
             with open(fp, encoding="utf-8", errors="replace") as f:
                 lines = f.readlines()
@@ -530,7 +533,9 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
                 "pricing.unpriced. Claude history before 2026-05-09 "
                 "predates on-disk transcript retention and is seeded from the "
                 "Logpile session ledger (session-start-day attribution, no "
-                "cache-write data)."
+                "cache-write data). Some session files may not be opened by "
+                "scripts, so usage in them can be missing; closedFiles under "
+                "accounting says how many."
             ),
             "models": pricing_models,
             "modelsAsOf": today.isoformat(),
@@ -544,7 +549,8 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
         },
         "accounting": getattr(daily_usage, "accounting", {
             "codex": {"unresolvedFiles": 0, "unresolvedTokens": 0,
-                      "legacyCacheOnlyTokens": 0},
+                      "legacyCacheOnlyTokens": 0, "closedFiles": 0},
+            "claude": {"closedFiles": 0},
         }),
         "leaderboards": leaderboards,
     }

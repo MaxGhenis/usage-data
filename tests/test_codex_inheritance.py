@@ -200,7 +200,8 @@ def test_unresolved_and_legacy_rows_still_publish(tmp_path):
     extract.aggregate_codex({"c.jsonl": child, "rotated.jsonl": legacy}, daily, {})
     assert total_daily(daily) == [30, 0, 0, 100, 13]
     assert daily.accounting["codex"] == {
-        "unresolvedFiles": 1, "unresolvedTokens": 110, "legacyCacheOnlyTokens": 33}
+        "unresolvedFiles": 1, "unresolvedTokens": 110, "legacyCacheOnlyTokens": 33,
+        "closedFiles": 0}
 
 
 def test_cache_only_old_algorithm_is_preserved(tmp_path, monkeypatch):

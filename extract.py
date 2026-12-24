@@ -83,6 +83,8 @@ from datetime import date, datetime, timezone
 from functools import cmp_to_key
 from pathlib import Path
 
+from access import openable
+
 HOME = Path.home()
 TRACKER_DIR = Path(__file__).resolve().parent
 CACHE_DB = TRACKER_DIR / "scan-cache.sqlite"
@@ -1052,13 +1054,17 @@ def _list_files(roots):
     return out
 
 
-def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1):
+def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, closed=None):
     """Return {path: result} for all files, using and refreshing the cache.
 
     A cache row hits only when size, mtime, AND algo version all match, so
     accounting-rule changes rescan every still-present file. Rotated files
     keep serving whatever algo version they were last scanned with (best
     available — their bytes are gone).
+
+    A new or changed file that may not be opened (access.py) is treated like
+    a rotated one: its last result stays, if there is one. ``closed``, a set,
+    collects these files.
     """
     cached = {
         p: (sz, mt, res, a)
@@ -1086,6 +1092,14 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1):
             results[p]["_cache"] = {"algo": hit[3], "present": True}
         else:
             todo.append((p, st.st_size, st.st_mtime))
+
+    if todo:
+        may_open = set(openable(t[0] for t in todo))
+        off_limits = {t[0] for t in todo} - may_open
+        on_disk -= off_limits
+        if closed is not None:
+            closed |= off_limits
+        todo = [t for t in todo if t[0] in may_open]
 
     if todo:
         with ProcessPoolExecutor(max_workers=workers) as ex:
@@ -1435,7 +1449,8 @@ class DailyUsage(defaultdict):
         super().__init__(_new_day, *args, **kwargs)
         self.codex_costs = defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
         self.accounting = {"codex": {"unresolvedFiles": 0, "unresolvedTokens": 0,
-                                     "legacyCacheOnlyTokens": 0}}
+                                     "legacyCacheOnlyTokens": 0, "closedFiles": 0},
+                           "claude": {"closedFiles": 0}}
 
 
 def aggregate_codex(results, daily, origin_map):
@@ -1483,15 +1498,18 @@ def extract_daily(workers: int = 8):
     con = _cache_conn()
     origin_map = load_origin_map(con)
     daily = DailyUsage()
+    closed = {"codex": set(), "claude": set()}
     codex_results = _scan_with_cache(
         con, "codex", _list_files(CODEX_ROOTS), scan_codex_file, workers,
-        algo=CODEX_SCAN_ALGO,
+        algo=CODEX_SCAN_ALGO, closed=closed["codex"],
     )
     aggregate_codex(codex_results, daily, origin_map)
     claude_results = _scan_with_cache(
         con, "claudecode", _list_files([CLAUDE_ROOT]), scan_claude_file, workers,
-        algo=CLAUDE_SCAN_ALGO,
+        algo=CLAUDE_SCAN_ALGO, closed=closed["claude"],
     )
+    for client, files in closed.items():
+        daily.accounting[client]["closedFiles"] = len(files)
     aggregate_claude(
         dedupe_claude_rows(claude_results, lambda p: _claude_origin(p, origin_map)),
         daily,

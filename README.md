@@ -56,7 +56,14 @@ content, no file paths, no project names.
   that begins with one and doesn't show where it ends. Typical causes are a
   parent file that is gone or ends too early, a total that moved further than
   its last request, and a damaged line. `legacyCacheOnlyTokens` are tokens
-  from files no longer on disk.
+  from files no longer on disk, or closed to scripts, whose earlier result is
+  still used.
+- **Some session files stay closed.** The machine keeps a list of session
+  files that no script may open, and new or changed files are checked against
+  it first (`access.py`). `closedFiles`, under `accounting.codex` and
+  `accounting.claude`, says how many were left closed. An earlier result of
+  such a file is still used if there is one. Otherwise its usage is missing
+  from the totals, so they are too low.
 - **Claude requests deduplicated globally** by `(message.id, requestId)`,
   keeping the **most complete** record (largest token total): subagent
   transcripts stream several usage snapshots per request (the first is a
@@ -194,6 +201,11 @@ The Codex comparisons in [RECONCILIATION.md](RECONCILIATION.md), with
 earlier rule that recognized only copied forks with dated turns, and one rate
 per model, so they don't describe the figures published now.
 
+## Files that stay closed
+
+The scripts need a file `local_rules.py` next to them and stop without it. Git
+ignores it, because it belongs to one machine. `access.py` describes it.
+
 ## Tests
 
 ```bash
@@ -209,6 +221,8 @@ uv run --no-project --with pytest --with hypothesis python -m pytest -q
 - `tests/test_codex_pricing.py`: every OpenAI rate, its dates, and long
   requests.
 - `tests/test_lane_share.py`: the lane report, and that it changes nothing.
+- `tests/test_access.py`: closed files are never opened, are reported, and keep
+  an earlier result; without a rules file nothing is opened.
 - `tests/test_accounting_properties.py`: every billed Claude request is
   counted exactly once at its billed vector, per-day totals equal the sum
   over unique requests, the result is independent of file order, and no model

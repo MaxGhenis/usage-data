@@ -12,6 +12,9 @@ Usage without a usable date shows as a blank month here. usage.json leaves it
 out of its daily rows and totals. The dollar columns are rounded separately, so
 they can differ by a cent.
 
+Files that access.py keeps closed are left out of every column, unless the
+cache has a result from an earlier scan.
+
 It changes and publishes nothing. It works on a temporary copy of the scan
 cache, writes no usage.json and uses no network. Until the refresh has scanned
 every file with the current rules, each run does that itself, which takes a
