@@ -154,12 +154,15 @@ HUMAN_ORIGINS = {"human_direct", "human_delegated"}
 # ─────────────────────────────────────────────────────────
 # Pricing — public API list prices, $ per 1M tokens.
 # Anthropic rows: platform.claude.com/docs/en/about-claude/pricing
-# (model pricing table, read 2026-09-29). Claude 4.6+ bill the full 1M
-# context at these rates (no long-context premium). cache_read is the
-# cache-hit rate — 0.1x input, except 0.05x on Opus 5.5 and 0.025x on
-# Fable 5.1; cw5m/cw1h are prompt-cache write rates (1.25x / 2x input).
+# (model pricing table, read 2026-12-24). Claude 4.6+ bill the full 1M
+# context at these rates, except Haiku 5.5: a request whose prompt is over
+# 100,000 tokens costs five times its row here. Claude usage is kept per
+# day, without request sizes, so Haiku 5.5 is a lower bound. "cached" is the
+# cache-hit rate — 0.1x input, except 0.05x on Opus 5.5 and 5.6 and
+# Sonnet 5.6, and 0.025x on Fable 5.1 and 5.2; cw5m/cw1h are prompt-cache
+# write rates (1.25x / 2x input).
 # OpenAI rows: developers.openai.com/api/docs/pricing, each model's own
-# page under /api/docs/models, and /api/docs/changelog (read 2026-12-23).
+# page under /api/docs/models, and /api/docs/changelog (read 2026-12-24).
 # PRICING retains launch rates for undated callers; OPENAI_RATE_CHANGES
 # supplies later standard rates at UTC start of day. GPT-5.6's launch rates,
 # with cached input at 90% off, are in openai.com/index/gpt-5-6. OpenAI bills
@@ -178,13 +181,17 @@ HUMAN_ORIGINS = {"human_direct", "human_delegated"}
 # ─────────────────────────────────────────────────────────
 PRICING = {
     # Anthropic
+    "claude-fable-5-2": {"input": 8.0,  "cached": 0.20, "output": 40.0, "cw5m": 10.0,  "cw1h": 16.0, "source": "Anthropic list"},
     "claude-fable-5-1": {"input": 10.0, "cached": 0.25, "output": 50.0, "cw5m": 12.50, "cw1h": 20.0, "source": "Anthropic list"},
     "claude-fable-5":   {"input": 10.0, "cached": 1.00, "output": 50.0, "cw5m": 12.50, "cw1h": 20.0, "source": "Anthropic list"},
+    "claude-opus-5-6":  {"input": 4.0,  "cached": 0.20, "output": 20.0, "cw5m": 5.00,  "cw1h": 8.0,  "source": "Anthropic list"},
     "claude-opus-5-5":  {"input": 4.0,  "cached": 0.20, "output": 20.0, "cw5m": 5.00,  "cw1h": 8.0,  "source": "Anthropic list"},
     "claude-opus-5":    {"input": 5.0,  "cached": 0.50, "output": 25.0, "cw5m": 6.25,  "cw1h": 10.0, "source": "Anthropic list"},
     "claude-opus-4-8":  {"input": 5.0,  "cached": 0.50, "output": 25.0, "cw5m": 6.25,  "cw1h": 10.0, "source": "Anthropic list"},
     # Fast mode (usage.speed == "fast"; scan_claude_file appends "-fast"):
     # 2x input/output, with the model's cache multipliers on top.
+    "claude-fable-5-2-fast": {"input": 16.0, "cached": 0.40, "output": 80.0, "cw5m": 20.0, "cw1h": 32.0, "source": "Anthropic list (fast mode)"},
+    "claude-opus-5-6-fast": {"input": 8.0,  "cached": 0.40, "output": 40.0, "cw5m": 10.0,  "cw1h": 16.0, "source": "Anthropic list (fast mode)"},
     "claude-opus-5-5-fast": {"input": 8.0,  "cached": 0.40, "output": 40.0, "cw5m": 10.0,  "cw1h": 16.0, "source": "Anthropic list (fast mode)"},
     "claude-opus-5-fast":   {"input": 10.0, "cached": 1.00, "output": 50.0, "cw5m": 12.50, "cw1h": 20.0, "source": "Anthropic list (fast mode)"},
     "claude-opus-4-8-fast": {"input": 10.0, "cached": 1.00, "output": 50.0, "cw5m": 12.50, "cw1h": 20.0, "source": "Anthropic list (fast mode)"},
@@ -195,13 +202,20 @@ PRICING = {
     "claude-opus-4-5":  {"input": 5.0,  "cached": 0.50, "output": 25.0, "cw5m": 6.25,  "cw1h": 10.0, "source": "Anthropic list"},
     "claude-opus-4-1":  {"input": 15.0, "cached": 1.50, "output": 75.0, "cw5m": 18.75, "cw1h": 30.0, "source": "Anthropic list"},
     "claude-opus-4":    {"input": 15.0, "cached": 1.50, "output": 75.0, "cw5m": 18.75, "cw1h": 30.0, "source": "Anthropic list"},
+    "claude-sonnet-5-6": {"input": 2.0, "cached": 0.10, "output": 10.0, "cw5m": 2.50,  "cw1h": 4.0,  "source": "Anthropic list"},
     "claude-sonnet-5-5": {"input": 2.0, "cached": 0.20, "output": 10.0, "cw5m": 2.50,  "cw1h": 4.0,  "source": "Anthropic list"},
     "claude-sonnet-5":  {"input": 2.0,  "cached": 0.20, "output": 10.0, "cw5m": 2.50,  "cw1h": 4.0,  "source": "Anthropic list"},
     "claude-sonnet-4-6": {"input": 3.0, "cached": 0.30, "output": 15.0, "cw5m": 3.75,  "cw1h": 6.0,  "source": "Anthropic list"},
     "claude-sonnet-4-5": {"input": 3.0, "cached": 0.30, "output": 15.0, "cw5m": 3.75,  "cw1h": 6.0,  "source": "Anthropic list"},
     "claude-sonnet-4":  {"input": 3.0,  "cached": 0.30, "output": 15.0, "cw5m": 3.75,  "cw1h": 6.0,  "source": "Anthropic list"},
+    "claude-haiku-5-5": {"input": 0.1,  "cached": 0.01, "output": 0.5,  "cw5m": 0.125, "cw1h": 0.2,  "source": "Anthropic list (prompts up to 100k tokens)"},
     "claude-haiku-4-5": {"input": 1.0,  "cached": 0.10, "output": 5.0,  "cw5m": 1.25,  "cw1h": 2.0,  "source": "Anthropic list"},
     # OpenAI
+    "gpt-6.3-astra":   {"input": 8.0,  "cached": 0.40, "output": 40.0, "source": "OpenAI list"},
+    "gpt-6.2-astra":   {"input": 8.0,  "cached": 0.40, "output": 40.0, "source": "OpenAI list"},
+    "gpt-6.2-sol":     {"input": 2.0,  "cached": 0.10, "output": 10.0, "source": "OpenAI list"},
+    "gpt-6.1-sol":     {"input": 2.0,  "cached": 0.10, "output": 10.0, "source": "OpenAI list"},
+    "gpt-6.1-terra":   {"input": 1.0,  "cached": 0.05, "output": 5.0,  "source": "OpenAI list"},
     "gpt-6-astra":     {"input": 10.0, "cached": 1.00, "output": 50.0, "source": "OpenAI list"},
     "gpt-6-sol":       {"input": 2.0,  "cached": 0.20, "output": 10.0, "source": "OpenAI list"},
     "gpt-6-luna":      {"input": 0.1,  "cached": 0.01, "output": 0.5,  "source": "OpenAI list"},
@@ -245,6 +259,7 @@ LONG_CONTEXT_INPUT_THRESHOLD = 272_000
 _LONG_CONTEXT_TIERS = {
     "gpt-5.4", "gpt-5.5", "gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra",
     "gpt-5.6-luna", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna",
+    "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra",
 }
 
 # What may follow a tier key without changing the price: a provider date

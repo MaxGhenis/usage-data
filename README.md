@@ -82,10 +82,14 @@ content, no file paths, no project names.
   stamps and Codex variants such as `-codex`), so a new generation such as
   `claude-opus-5-5` can never inherit an older row's rates. A model with no
   row is published at $0 and named under `pricing.unpriced` in `usage.json`.
+  `codex-auto-review` stays there: OpenAI lists no price for it.
   - **Claude** rates come from
     [Anthropic's pricing page](https://platform.claude.com/docs/en/about-claude/pricing).
-    Each model has one rate for all dates, fast mode has its own rows, and
-    none of the models priced here has a long-context premium.
+    Each model has one rate for all dates, and fast mode has its own rows.
+    Only Haiku 5.5 charges more for long prompts: five times as much for a
+    request over 100,000 input tokens. Claude usage is kept per day, without
+    request sizes, so Haiku 5.5 is priced at its lower rates and its cost
+    here is a lower bound.
   - **Codex** requests are each priced by their UTC date and their size. The
     rates come from [OpenAI's pricing page](https://developers.openai.com/api/docs/pricing)
     and its [model pages](https://developers.openai.com/api/docs/models);
@@ -186,7 +190,7 @@ Every other model here has one rate, listed on its model page.
 - **Long requests.** A request with more than 272,000 input tokens, cached
   ones included, costs twice as much for input and cached input and 1.5 times
   as much for output ([pricing page](https://developers.openai.com/api/docs/pricing)).
-  This applies to GPT-5.4, 5.5, 5.6 and 6 (not GPT-5.4 mini), one request at
+  This applies to GPT-5.4, 5.5, 5.6 and 6 to 6.3 (not GPT-5.4 mini), one request at
   a time.
 - **Unknown size.** Where a file doesn't record a request's size, as in cached
   results from older versions of this scanner, the ordinary rate is used.
