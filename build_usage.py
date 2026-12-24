@@ -4,8 +4,8 @@
 Data source: raw Claude Code and Codex session JSONL on this machine,
 processed by extract.py (see its docstring for the accounting rules).
 Headlines: usage is dated to when each API call happened (per-event
-timestamps, UTC), codex fork/resume replays are excluded via structural
-detection (not timing heuristics), genuine codex counter resets are
+timestamps, UTC), Codex history that a fork, spawned child or reverted
+thread inherits is not counted again, Codex counter resets are
 summed as billing epochs, Claude messages are deduplicated across
 resumed session files, and Claude cache-creation tokens are captured and
 priced. Every model is priced at its own generation's list rates
@@ -14,16 +14,13 @@ named under pricing.unpriced rather than borrowing a neighbour's price.
 A scan cache plus a one-time seed from the Logpile ledger keep
 months alive after the CLIs rotate their on-disk transcripts.
 
-Dollar figures are raw per-model token counts at public API list prices
-(standard tier; no Batch/Flex/long-context modifiers), cross-checked
-against LiteLLM's pricing table. This methodology reconciles with
-logpile's adversarially reviewed strict accounting (session_daily_
-effective). It intentionally diverges from `ccusage monthly` on Codex:
-ccusage-class same-second replay detection both counts inherited fork
-history that spans multiple wall-clock seconds and discards usage after
-genuine cumulative-counter resets (see RECONCILIATION.md).
+Dollar figures use public API list prices (standard tier; no Batch/Flex
+modifiers). Codex events use the rate for their UTC date and a per-request
+long-context premium where applicable. Remaining uncertainty is published
+under accounting.codex; it never blocks the build. See RECONCILIATION.md
+for comparisons with ccusage and the retained legacy cache.
 
-Output schema (unchanged):
+Output schema (daily buckets unchanged; additive pricing/accounting metadata):
 {
   "generatedAt": ISO8601,
   "dateRange": {start, end},
@@ -33,6 +30,8 @@ Output schema (unchanged):
   "byModel": [ {client, model, priceSource, human:{tokens,cost},
                 automated:{tokens,cost}, all:{tokens,cost}} ],
   "pricing": {note, models:[...], unpriced:[{client, model, tokens}]},
+  "accounting": {codex:{unresolvedFiles, unresolvedTokens, legacyCacheOnlyTokens,
+                        closedFiles}, claude:{closedFiles}},
   "leaderboards": {tokscale, straude}
 }
 """
@@ -41,6 +40,7 @@ from __future__ import annotations
 
 import json
 import glob
+import os
 import sqlite3
 import sys
 import urllib.request
@@ -48,15 +48,18 @@ from datetime import datetime, date, timedelta, timezone
 from pathlib import Path
 from collections import defaultdict
 
+from access import openable
 from extract import (
     HUMAN_ORIGINS,
     LOGPILE_DB,
     N_FIELDS,
+    OPENAI_RATE_CHANGES,
     PRICING,
     connect_logpile_ro,
     cost_usd,
-    extract_daily,
+    _extract_daily,
     resolve_price,
+    session_files,
 )
 
 USERNAME = "maxghenis"
@@ -81,6 +84,45 @@ def _bucket():
 _CLAUDE_SKIP_DISPLAY = {"/clear", "/compact", "exit", "exit0", "exit1"}
 
 
+def prompt_files():
+    """(Claude's prompt history, Claude session files, Codex session files)."""
+    history = Path.home() / ".claude" / "history.jsonl"
+    claude = glob.glob(
+        str(Path.home() / ".claude" / "projects" / "**" / "*.jsonl"),
+        recursive=True,
+    )
+    codex = sorted(
+        glob.glob(
+            str(Path.home() / ".codex" / "sessions" / "**" / "*.jsonl"),
+            recursive=True,
+        )
+    ) + sorted(
+        glob.glob(str(Path.home() / ".codex" / "archived_sessions" / "*.jsonl"))
+    )
+    return [str(history)] if history.exists() else [], claude, codex
+
+
+def read_sessions(workers=8):
+    """(usage by day, prompts by date), asking access.py once about every file.
+
+    Prompts are counted anew on each run. So if there is no prompt source, or
+    a client has some and all are closed, publishing would set its prompts to
+    zero. That most likely means the rules have failed, and this stops instead.
+    """
+    files, prompts = session_files(), prompt_files()
+    history, claude, codex = prompts
+    may_open = set(openable(dict.fromkeys([*files["codex"], *files["claude"], *history, *claude, *codex])))
+    sources = [paths for paths in (history + claude, codex) if paths]
+    if not sources or any(may_open.isdisjoint(paths) for paths in sources):
+        raise RuntimeError("no file with a client's prompts may be opened, so nothing is published")
+    daily = _extract_daily(files, may_open, workers)
+    # The two listings can differ by a file made in between, so count over both.
+    for client, paths in (("codex", codex), ("claude", history + claude)):
+        closed = {*files[client], *paths} - may_open
+        daily.accounting[client]["closedFiles"] = sum(map(os.path.exists, closed))
+    return daily, _count_prompts(prompts, may_open)
+
+
 def parse_real_user_prompts():
     """Walk Claude Code + Codex sources for real user-typed prompts.
 
@@ -90,37 +132,40 @@ def parse_real_user_prompts():
     per-project session files. Codex: user_message events in session JSONL,
     skipping automated exec / subagent sessions.
     """
+    files = prompt_files()
+    return _count_prompts(files, set(openable(path for paths in files for path in paths)))
+
+
+def _count_prompts(files, may_open):
+    """parse_real_user_prompts() for a caller that has asked access.py about these files."""
+    history, cc_files, cx_files = ([p for p in paths if p in may_open] for paths in files)
     daily = defaultdict(lambda: {"claude": 0, "codex": 0})
 
     cc_per_day_history: dict[str, int] = defaultdict(int)
     cc_per_day_projects: dict[str, int] = defaultdict(int)
 
-    history_path = Path.home() / ".claude" / "history.jsonl"
-    try:
-        with open(history_path, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                display = (obj.get("display") or "").strip()
-                if not display or display in _CLAUDE_SKIP_DISPLAY:
-                    continue
-                ts_ms = obj.get("timestamp", 0)
-                try:
-                    d = datetime.fromtimestamp(ts_ms / 1000).date()
-                except Exception:
-                    continue
-                cc_per_day_history[d.isoformat()] += 1
-    except OSError:
-        pass
+    for fp in history:
+        try:
+            with open(fp, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    display = (obj.get("display") or "").strip()
+                    if not display or display in _CLAUDE_SKIP_DISPLAY:
+                        continue
+                    ts_ms = obj.get("timestamp", 0)
+                    try:
+                        d = datetime.fromtimestamp(ts_ms / 1000).date()
+                    except Exception:
+                        continue
+                    cc_per_day_history[d.isoformat()] += 1
+        except OSError:
+            pass
 
-    cc_files = glob.glob(
-        str(Path.home() / ".claude" / "projects" / "**" / "*.jsonl"),
-        recursive=True,
-    )
     for fp in cc_files:
         try:
             with open(fp, encoding="utf-8", errors="replace") as f:
@@ -160,14 +205,6 @@ def parse_real_user_prompts():
             cc_per_day_history.get(day, 0), cc_per_day_projects.get(day, 0)
         )
 
-    cx_files = sorted(
-        glob.glob(
-            str(Path.home() / ".codex" / "sessions" / "**" / "*.jsonl"),
-            recursive=True,
-        )
-    ) + sorted(
-        glob.glob(str(Path.home() / ".codex" / "archived_sessions" / "*.jsonl"))
-    )
     for fp in cx_files:
         try:
             with open(fp, encoding="utf-8", errors="replace") as f:
@@ -331,6 +368,7 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
     if not daily_usage:
         return None
 
+    generated_at = datetime.now(timezone.utc)
     by_date: dict[str, dict] = {}
     by_model: dict[tuple, dict] = {}
 
@@ -348,7 +386,15 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
             for client, models in clients.items():
                 for model, v in models.items():
                     tokens = sum(v)
-                    cost = cost_usd(model, v)
+                    cost = None
+                    if client == "codex":
+                        cost = (
+                            getattr(daily_usage, "codex_costs", {})
+                            .get(day, {}).get(group, {}).get(model)
+                        )
+                    if cost is None:
+                        # Legacy cache rows lack request context sizes.
+                        cost = cost_usd(model, v, day)
                     b = row[group][client]
                     b["tokens"] += tokens
                     b["cost"] += cost
@@ -439,7 +485,7 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
             out[g]["total"]["cost"] = round(out[g]["total"]["cost"], 2)
         return out
 
-    today = date.today()
+    today = generated_at.date()
     summary = {
         "week": window(daily_rows, today - timedelta(days=6), today),
         "month": window(daily_rows, today - timedelta(days=29), today),
@@ -487,24 +533,32 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
             **({"cacheWrite5m": v["cw5m"], "cacheWrite1h": v["cw1h"]} if "cw5m" in v else {}),
             "source": v["source"],
         }
-        for k, v in PRICING.items()
+        for k in PRICING
+        for v in [resolve_price(k, today)]
     ]
 
     return {
-        "generatedAt": datetime.now(timezone.utc).isoformat(),
+        "generatedAt": generated_at.isoformat(),
         "dateRange": {"start": start_d.isoformat(), "end": max(end_d, today).isoformat()},
         "daily": daily_rows,
         "summary": summary,
         "byModel": by_model_out,
         "pricing": {
             "note": (
-                "Costs computed from raw per-model token counts at public API "
-                "list prices (standard short-context; no Batch/Flex/long-context "
-                "modifiers), cross-checked against LiteLLM. Usage is dated to "
+                "Costs computed at public API list prices (standard tier; "
+                "no Batch/Flex modifiers). Codex events use rates for their "
+                "UTC usage date, with announced changes effective at UTC "
+                "start of day, and OpenAI's long-context rates for each "
+                "request above 272,000 input tokens on GPT-5.4/5.5/5.6 and "
+                "GPT-6 tiers. Codex cache writes are priced as plain input. "
+                "Legacy cache rows without request context sizes use dated "
+                "short-context rates and are reported under accounting.codex. "
+                "Usage is dated to "
                 "when each API call happened (per-message timestamps, UTC). "
-                "Codex fork/resume replays are excluded via structural "
-                "detection (forked_from_id lineage + task_started clock "
-                "agreement) and genuine counter resets are summed as billing "
+                "Codex history that a fork, spawned child or reverted thread "
+                "inherits is not counted again, and usage whose origin the "
+                "session files cannot prove is reported under "
+                "accounting.codex; genuine counter resets are summed as billing "
                 "epochs; Claude API requests are deduplicated across stream "
                 "snapshots and resumed sessions by (message id, request id), "
                 "keeping the most complete record; Claude cache-creation "
@@ -514,22 +568,34 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
                 "pricing.unpriced. Claude history before 2026-05-09 "
                 "predates on-disk transcript retention and is seeded from the "
                 "Logpile session ledger (session-start-day attribution, no "
-                "cache-write data)."
+                "cache-write data). Some session files may not be opened by "
+                "scripts, so usage and prompts in them can be missing; "
+                "closedFiles under accounting says how many."
             ),
             "models": pricing_models,
+            "modelsAsOf": today.isoformat(),
+            "initialRates": {
+                model: {field: PRICING[model][field]
+                        for field in ("input", "cached", "output")}
+                for model in OPENAI_RATE_CHANGES
+            },
+            "rateChanges": OPENAI_RATE_CHANGES,
             "unpriced": unpriced,
         },
+        "accounting": getattr(daily_usage, "accounting", {
+            "codex": {"unresolvedFiles": 0, "unresolvedTokens": 0,
+                      "legacyCacheOnlyTokens": 0, "closedFiles": 0},
+            "claude": {"closedFiles": 0},
+        }),
         "leaderboards": leaderboards,
     }
 
 
 def main():
-    print("Extracting daily usage from session JSONL (cached scan)...")
-    daily_usage = extract_daily()
+    print("Reading usage and real user prompts from session JSONL...")
+    daily_usage, prompts_by_date = read_sessions()
     print("Reading message counts from logpile.db...")
     msgs_by_day = read_msgs_by_day()
-    print("Parsing JSONL for real user prompts...")
-    prompts_by_date = parse_real_user_prompts()
     print("Fetching leaderboards...")
     leaderboards = fetch_leaderboards()
     output = build(daily_usage, msgs_by_day, prompts_by_date, leaderboards)

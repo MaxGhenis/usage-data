@@ -13,16 +13,61 @@ content, no file paths, no project names.
 - **Dated to when usage happened.** Every API call is bucketed by its own
   timestamp (UTC), not by session start, so sessions that span weeks don't
   pile onto their start date.
-- **Bill-faithful codex accounting.** Codex fork/resume writes a snapshot
-  file containing a full replay of prior history under a fresh session id.
-  Replays are detected **structurally** — the leaf `session_meta` (carrying
-  `forked_from_id`) adjacent to the copied ancestor's `session_meta`, with
-  the native boundary at the first `task_started` whose preserved
-  `started_at` agrees with its own outer timestamp — never by wall-clock
-  timing, which misses multi-second copied prefixes and falsely discards
-  fresh same-second work. Genuine cumulative-counter resets segment a file
-  into billing epochs that are summed; rate-limit-only heartbeats are
-  ignored. Only live continuation deltas of `total_token_usage` count.
+- **Codex history is counted once.** A Codex session file keeps a running
+  total. A fork, a spawned child or a reverted thread goes on from an earlier
+  total, and its file often repeats the earlier lines under new timestamps.
+  Each file counts only what its own thread added, apart from the
+  [known gaps](#known-gaps-in-the-codex-counts). Copied lines come first in a
+  file, and the best evidence there is decides where the thread's own begin:
+  1. **Line numbers**, in files begun by Codex 0.145 or later: the first line
+     that is a spawned child's own (`subagent_history_start_ordinal`), or the
+     file and line that a fork or reverted thread goes on from
+     (`history_base`). Spawned children count from zero in these files.
+  2. **When each turn began.** A turn can't start before its thread exists,
+     and a copied turn keeps its id and start time. Since Codex 0.100
+     (February 2026), the ids of turns and threads hold the millisecond they
+     were made. Without such ids, a turn from the same second as its thread
+     proves nothing.
+  3. **The parent's file.** Totals at the start that the parent's file has too
+     are copies. What follows is the thread's own if the parent's file shows
+     what came next there. If it ends at that point, lines may be missing from
+     it, and what follows is reported.
+  4. Otherwise, the first total minus the last request.
+
+  Naming a parent is not enough: a child that copied nothing counts in full.
+  Nor is timing: several updates in one second can be real work, and a copy
+  can take many seconds.
+- **A Codex session in several files counts once.** Copies in another home or
+  under another name are recognized by the thread's id and by totals with the
+  same timestamps. If two copies were both continued, the later work of each
+  counts, with one exception under
+  [known gaps](#known-gaps-in-the-codex-counts).
+- **Codex counter resets.** An all-zero total starts a new count, and the
+  counts are added up. Input, cached input and output are held back
+  separately. If one goes down in any other way, it adds nothing until it
+  catches up, while the others still count, and the file is reported.
+  Rate-limit-only updates are ignored.
+- **What the scanner finds uncertain is published and reported.** It doesn't
+  notice every case: see [known gaps](#known-gaps-in-the-codex-counts).
+  `accounting.codex` in `usage.json` holds `unresolvedFiles` and
+  `unresolvedTokens`: the session files with a doubt about origin, date or
+  size, and the tokens it touches.
+  Those tokens are counted, unless they look like a copy or stand in a file
+  that begins with one and doesn't show where it ends. Typical causes are a
+  parent file that is gone or ends too early, a total that moved further than
+  its last request, and a damaged line. `legacyCacheOnlyTokens` are tokens
+  from files no longer on disk, or closed to scripts, whose earlier result is
+  still used.
+- **Some session files stay closed.** The machine keeps a list of session
+  files that no script may open. Each script asks once (`access.py`), about
+  every session file it could open, before it opens any. `closedFiles`, under
+  `accounting.codex` and `accounting.claude`, counts the closed files that are
+  on disk. Claude's prompt history counts as one of them if it's closed.
+  - **Tokens:** a result from an earlier scan is still used. Anything newer is
+    missing, so the totals can be too low.
+  - **Prompts:** they are counted anew on every run, so a closed session's
+    prompts drop out, earlier ones included. Claude's prompt history can still
+    hold them.
 - **Claude requests deduplicated globally** by `(message.id, requestId)`,
   keeping the **most complete** record (largest token total): subagent
   transcripts stream several usage snapshots per request (the first is a
@@ -32,41 +77,142 @@ content, no file paths, no project names.
   which file sorts last.
 - **Cache-creation captured.** Claude prompt-cache writes are priced at the
   5m/1h write rates; cache reads at the cache-hit rate.
-- **Pricing** is pinned per model generation at public list prices
-  (standard tier, no Batch/Flex modifiers; Claude 4.6+ have no
-  long-context premium), from Anthropic's pricing page and, for OpenAI,
-  cross-checked against LiteLLM's pricing table. A price row applies only
-  to its own model id (plus date stamps and Codex variants such as
-  `-codex`), so a new generation such as `claude-opus-5-5` can never
-  inherit an older row's rates; a model with no row is published at $0
-  and named under `pricing.unpriced` in `usage.json`. Claude fast-mode
-  requests are priced at their own fast-mode rows.
+- **Pricing** uses public list prices for the standard tier, without Batch or
+  Flex discounts. A price row applies only to its own model id (plus date
+  stamps and Codex variants such as `-codex`), so a new generation such as
+  `claude-opus-5-5` can never inherit an older row's rates. A model with no
+  row is published at $0 and named under `pricing.unpriced` in `usage.json`.
+  - **Claude** rates come from
+    [Anthropic's pricing page](https://platform.claude.com/docs/en/about-claude/pricing).
+    Each model has one rate for all dates, fast mode has its own rows, and
+    none of the models priced here has a long-context premium.
+  - **Codex** requests are each priced by their UTC date and their size. The
+    rates come from [OpenAI's pricing page](https://developers.openai.com/api/docs/pricing)
+    and its [model pages](https://developers.openai.com/api/docs/models);
+    see [Codex prices](#codex-prices).
 - **Durability.** A local scan cache (keyed by size, mtime, and accounting-
   algorithm version) retains per-file results after Claude Code rotates
-  transcripts (~30 days) or codex archives sessions. For days whose
-  transcripts rotated before the cache existed, `claude_history_seed.json`
-  carries the Logpile ledger's deduplicated daily totals; per day, whichever
-  source knows more tokens wins wholesale.
-- **Coverage:** `~/.codex{,-2,-3,-4}/{sessions,archived_sessions}`,
-  OpenClaw codex homes, and `~/.claude/projects` (including
-  `subagents/` transcripts).
+  transcripts (~30 days) or codex archives sessions. A file that is gone
+  keeps the result of the version that last read it, so Codex files that
+  disappeared before the rules above can still hold history counted twice.
+  For days whose transcripts rotated before the cache existed,
+  `claude_history_seed.json` carries the Logpile ledger's deduplicated daily
+  totals; per day, whichever source knows more tokens wins wholesale.
+- **Coverage:** `~/.codex{,-2,-3,-4}/{sessions,archived_sessions}`, the same
+  two folders anywhere under `~/.subfleet/lanes/codex-*`, OpenClaw codex
+  homes, and `~/.claude/projects` (including `subagents/` transcripts).
+  - The search under the lane homes skips folders named `node_modules`,
+    `.git`, `plugins`, `skills`, `logs` and `tmp`. It doesn't look for more
+    session folders inside one it has found, but it reads every session file
+    in there.
+  - Only `.jsonl` files are read. Codex can be set to compress old sessions
+    to `.jsonl.zst`; those keep their last cached result, if there is one.
+- **Human or automated** comes from [Logpile](https://logpile.ai)'s
+  classification of where each session started. Sessions that Logpile doesn't
+  know, which can include those in the lane homes, are classed by their own
+  metadata:
+  - Codex: spawned children and `codex exec` runs are automated, sessions
+    from the desktop app or VS Code are human, and everything else is
+    automated, the terminal included.
+  - Claude Code: a subagent takes its parent session's class and is automated
+    if that is unknown too. Any other session is human.
+
+### Known gaps in the Codex counts
+
+These cases lose usage, and `accounting.codex` doesn't report it:
+
+- **A spawned child's earlier requests.** The first total saved in the child's
+  file covers more than its last request, and the part before that request
+  happens to equal a total in the parent's file. That part is taken for the
+  parent's and left out.
+- **Two continued copies with the same totals.** A session was copied before
+  its first request, both files kept the same name, and both were continued.
+  If every total in one also stands in the other, only one of them counts.
+- **A fork's request that equals its parent's.** An early fork, from before
+  Codex 0.100, goes on from an earlier turn. Its next request has the same size
+  as the parent's next one and is saved within about a second of the total
+  before it. It is taken for a copy and left out.
+
+None of the three was found in the 18,968 session files checked on
+December 23, 2026, of 29,098 on the machine.
+
+One rarer case counts too much instead, also without a report, and that check
+didn't look for it: a session from before Codex 0.100 was copied, both copies
+were continued, and the one that was forked is gone. The fork's copied history
+is then counted again.
+
+### What the lane homes add
+
+`python3 lane_share.py` prints Codex tokens and cost per month over all
+session folders, without the ones under `~/.subfleet/lanes`, and the
+difference. That is the effect of including the lane folders: a file there can
+also change what a file elsewhere counts. Usage without a usable date shows as
+a blank month here and is left out of the daily rows and totals in
+`usage.json`. The dollar columns are rounded separately, so they can differ by
+a cent. The report works on a temporary copy of the scan cache and publishes
+nothing.
+
+### Codex prices
+
+Dollars per million tokens. A change applies from 00:00 UTC on its date.
+
+| Model | From | Input | Cached input | Output | Source |
+|---|---|---:|---:|---:|---|
+| GPT-5.6 Terra | launch | 2.50 | 0.25 | 15 | [launch post](https://openai.com/index/gpt-5-6/) |
+| GPT-5.6 Terra | 2026-07-30 | 2 | 0.20 | 12 | [July 30 post](https://openai.com/index/advancing-the-price-performance-frontier-with-gpt-5-6/), [model page](https://developers.openai.com/api/docs/models/gpt-5.6-terra) |
+| GPT-5.6 Luna | launch | 1 | 0.10 | 6 | [launch post](https://openai.com/index/gpt-5-6/) |
+| GPT-5.6 Luna | 2026-07-30 | 0.20 | 0.02 | 1.20 | [July 30 post](https://openai.com/index/advancing-the-price-performance-frontier-with-gpt-5-6/), [model page](https://developers.openai.com/api/docs/models/gpt-5.6-luna) |
+| GPT-5.6 Sol | launch | 5 | 0.50 | 30 | [launch post](https://openai.com/index/gpt-5-6/) |
+| GPT-5.6 Sol | 2026-08-21 | 4 | 0.40 | 20 | [changelog](https://developers.openai.com/api/docs/changelog), promotional |
+| GPT-5.6 Sol | 2026-11-30 | 5 | 0.50 | 30 | [model page](https://developers.openai.com/api/docs/models/gpt-5.6-sol) |
+
+Two of these rest on more than the page named:
+
+- **Cached input at launch and during Sol's promotion.** The launch post gives
+  input and output prices and a 90% discount for cached input, which is where
+  0.25, 0.10, 0.50 and 0.40 come from. OpenAI's pages no longer show Sol's
+  0.40; [RuntimeWire](https://runtimewire.com/article/gpt-5-6-sol-promo-pricing-november-30-customer-email)
+  read it on OpenAI's model page while the promotion ran.
+- **November 30, the end of Sol's promotion.** OpenAI's changelog only says "at
+  least through November 21, 2026", and its other pages no longer mention the
+  promotion. The date comes from RuntimeWire's report of an email from OpenAI
+  to a customer, from [a customer on OpenAI's forum](https://community.openai.com/t/20-price-reduction-for-gpt-5-6-sol-api-codex-credits-and-chatgpt-work/1391726)
+  who describes the same email, and from [TokenCost](https://tokencost.app/blog/gpt-5-6-sol-promo-ends-november-30),
+  which quoted OpenAI's pricing page in November. They leave open whether the
+  promotion still covered November 30 itself. Here it doesn't.
+
+Every other model here has one rate, listed on its model page.
+
+- **Long requests.** A request with more than 272,000 input tokens, cached
+  ones included, costs twice as much for input and cached input and 1.5 times
+  as much for output ([pricing page](https://developers.openai.com/api/docs/pricing)).
+  This applies to GPT-5.4, 5.5, 5.6 and 6 (not GPT-5.4 mini), one request at
+  a time.
+- **Unknown size.** Where a file doesn't record a request's size, as in cached
+  results from older versions of this scanner, the ordinary rate is used.
+- **Cache writes.** From GPT-5.6 on, OpenAI charges 1.25 times the input rate
+  for them ([prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)).
+  Here they are priced as plain input, which is too low.
+
+## Checks against other counters
 
 Claude figures match [`ccusage`](https://github.com/ryoppippi/ccusage)
 20.0.24 run with `--timezone UTC` to the cent for July 2026, and day by
 day for September 1–27 (see RECONCILIATION.md, 2026-09-28).
 
-This methodology reconciles month-by-month with
-[Logpile](https://logpile.ai)'s adversarially reviewed strict accounting
-(`session_daily_effective`, native columns) — exact on most months, within
-~2% elsewhere, with the residual fully attributed to private sessions the
-ledger intentionally excludes. It **intentionally diverges from
-[`ccusage`](https://github.com/ryoppippi/ccusage)-class counters on Codex**,
-which both count inherited fork history whose replay spans multiple
-wall-clock seconds and discard usage after genuine counter resets; see
-[RECONCILIATION.md](RECONCILIATION.md).
+The Codex comparisons in [RECONCILIATION.md](RECONCILIATION.md), with
+[Logpile](https://logpile.ai) and ccusage, are from July 2026. They used an
+earlier rule that recognized only copied forks with dated turns, and one rate
+per model, so they don't describe the figures published now.
 
-Human/automated split comes from [Logpile](https://logpile.ai) session-origin
-classification.
+## Files that stay closed
+
+The scripts need a file `local_rules.py` next to them. Git ignores it, because
+it belongs to one machine. `access.py` describes it. If it's missing or fails,
+the scripts stop before they open any session file, and `usage.json` stays as it
+was. A refresh also stops if there is no file to count prompts from, or if all
+of Claude's or all of Codex's are closed. Prompts are counted anew each time, so
+the page would show zero, and the rules have most likely failed.
 
 ## Tests
 
@@ -74,7 +220,18 @@ classification.
 uv run --no-project --with pytest --with hypothesis python -m pytest -q
 ```
 
-`tests/test_accounting_properties.py` holds the property tests: every
-billed Claude request is counted exactly once at its billed vector, per-day
-totals equal the sum over unique requests, the result is independent of
-file order, and no model id is priced at another generation's rates.
+- `tests/test_codex_sessions.py`: forks, spawned children, resumes and counter
+  resets, and files that are missing, cut short, damaged, duplicated or
+  converted, in the file formats Codex has used, and random mixtures of them.
+  Every session must count exactly its own requests or report a doubt.
+- `tests/test_codex_inheritance.py`: matching a parent's counters, the scan
+  cache, and what is reported as unresolved.
+- `tests/test_codex_pricing.py`: every OpenAI rate, its dates, and long
+  requests.
+- `tests/test_lane_share.py`: the lane report, and that it changes nothing.
+- `tests/test_access.py`: closed files are never opened, are counted, and keep
+  an earlier result; without rules that work, nothing is opened or written.
+- `tests/test_accounting_properties.py`: every billed Claude request is
+  counted exactly once at its billed vector, per-day totals equal the sum
+  over unique requests, the result is independent of file order, and no model
+  id is priced at another generation's rates.

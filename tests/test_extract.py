@@ -458,3 +458,23 @@ class TestSeedMerge:
             "claude-fable-5": [0, 0, 0, 1000, 100]
         }
         assert dict(daily["2026-06-01"]["automated"]["claude"]) == {}
+
+
+class TestCodexRoots:
+    def test_lane_homes_are_found_at_any_depth_without_searching_sessions(self, tmp_path):
+        lanes = tmp_path / "lanes"
+        wanted = [
+            "codex-1/sessions",
+            "codex-1/archived_sessions",
+            "codex-2/.codex/sessions",
+            "codex-3/homes/a/.codex/archived_sessions",
+        ]
+        ignored = [
+            "codex-1/sessions/2026/12/23/sessions",  # inside a session tree
+            "codex-2/node_modules/pkg/sessions",
+            "claude-1/sessions",  # not a Codex lane
+        ]
+        for folder in wanted + ignored:
+            (lanes / folder).mkdir(parents=True)
+        assert sorted(extract._lane_session_roots(lanes)) == sorted(lanes / w for w in wanted)
+        assert extract._lane_session_roots(tmp_path / "absent") == []
