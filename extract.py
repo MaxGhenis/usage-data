@@ -1494,14 +1494,14 @@ def session_files():
     return {"codex": _list_files(CODEX_ROOTS), "claude": _list_files([CLAUDE_ROOT])}
 
 
-def extract_daily(workers: int = 8, files=None, may_open=None):
-    """Full extraction, always publishable with additive accounting metadata.
+def extract_daily(workers: int = 8):
+    """Full extraction, always publishable with additive accounting metadata."""
+    files = session_files()
+    return _extract_daily(files, set(openable(files["codex"] + files["claude"])), workers)
 
-    A caller that has listed the files and asked access.py passes both answers.
-    """
-    files = files or session_files()
-    if may_open is None:
-        may_open = set(openable(files["codex"] + files["claude"]))
+
+def _extract_daily(files, may_open, workers):
+    """extract_daily() for a caller that has asked access.py about these files."""
     con = _cache_conn()
     origin_map = load_origin_map(con)
     daily = DailyUsage()

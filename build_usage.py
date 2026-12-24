@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import json
 import glob
+import os
 import sqlite3
 import sys
 import urllib.request
@@ -56,7 +57,7 @@ from extract import (
     PRICING,
     connect_logpile_ro,
     cost_usd,
-    extract_daily,
+    _extract_daily,
     resolve_price,
     session_files,
 )
@@ -104,20 +105,25 @@ def prompt_files():
 def read_sessions(workers=8):
     """(usage by day, prompts by date), asking access.py once about every file.
 
-    If every file is closed, the rules have most likely failed. Publishing
-    would then set all prompts to zero, so this stops instead.
+    Prompts are counted anew on each run. So if there is no prompt source, or
+    a client has some and all are closed, publishing would set its prompts to
+    zero. That most likely means the rules have failed, and this stops instead.
     """
     files, prompts = session_files(), prompt_files()
-    asked = list(dict.fromkeys(path for paths in (*files.values(), *prompts) for path in paths))
-    may_open = set(openable(asked))
-    if asked and not may_open:
-        raise RuntimeError("every session file is closed, so nothing is published")
-    daily = extract_daily(workers, files, may_open)
-    daily.accounting["claude"]["closedFiles"] += len(set(prompts[0]) - may_open)
-    return daily, parse_real_user_prompts(prompts, may_open)
+    history, claude, codex = prompts
+    may_open = set(openable(dict.fromkeys([*files["codex"], *files["claude"], *history, *claude, *codex])))
+    sources = [paths for paths in (history + claude, codex) if paths]
+    if not sources or any(may_open.isdisjoint(paths) for paths in sources):
+        raise RuntimeError("no file with a client's prompts may be opened, so nothing is published")
+    daily = _extract_daily(files, may_open, workers)
+    # The two listings can differ by a file made in between, so count over both.
+    for client, paths in (("codex", codex), ("claude", history + claude)):
+        closed = {*files[client], *paths} - may_open
+        daily.accounting[client]["closedFiles"] = sum(map(os.path.exists, closed))
+    return daily, _count_prompts(prompts, may_open)
 
 
-def parse_real_user_prompts(files=None, may_open=None):
+def parse_real_user_prompts():
     """Walk Claude Code + Codex sources for real user-typed prompts.
 
     Returns {date: {"claude": int, "codex": int}}.
@@ -125,12 +131,13 @@ def parse_real_user_prompts(files=None, may_open=None):
     Claude: union (max per day) of ~/.claude/history.jsonl and the
     per-project session files. Codex: user_message events in session JSONL,
     skipping automated exec / subagent sessions.
-
-    A caller that has listed the files and asked access.py passes both answers.
     """
-    files = files or prompt_files()
-    if may_open is None:
-        may_open = set(openable(path for paths in files for path in paths))
+    files = prompt_files()
+    return _count_prompts(files, set(openable(path for paths in files for path in paths)))
+
+
+def _count_prompts(files, may_open):
+    """parse_real_user_prompts() for a caller that has asked access.py about these files."""
     history, cc_files, cx_files = ([p for p in paths if p in may_open] for paths in files)
     daily = defaultdict(lambda: {"claude": 0, "codex": 0})
 
@@ -562,7 +569,7 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
                 "predates on-disk transcript retention and is seeded from the "
                 "Logpile session ledger (session-start-day attribution, no "
                 "cache-write data). Some session files may not be opened by "
-                "scripts, so new usage and prompts in them are missing; "
+                "scripts, so usage and prompts in them can be missing; "
                 "closedFiles under accounting says how many."
             ),
             "models": pricing_models,

@@ -59,10 +59,10 @@ content, no file paths, no project names.
   from files no longer on disk, or closed to scripts, whose earlier result is
   still used.
 - **Some session files stay closed.** The machine keeps a list of session
-  files that no script may open. Each script asks about every file at once
-  (`access.py`) before it opens any. `closedFiles`, under `accounting.codex`
-  and `accounting.claude`, counts the closed files that are on disk. Claude's
-  prompt history counts as one of them if it's closed.
+  files that no script may open. Each script asks once (`access.py`), about
+  every session file it could open, before it opens any. `closedFiles`, under
+  `accounting.codex` and `accounting.claude`, counts the closed files that are
+  on disk. Claude's prompt history counts as one of them if it's closed.
   - **Tokens:** a result from an earlier scan is still used. Anything newer is
     missing, so the totals can be too low.
   - **Prompts:** they are counted anew on every run, so a closed session's
@@ -210,8 +210,9 @@ per model, so they don't describe the figures published now.
 The scripts need a file `local_rules.py` next to them. Git ignores it, because
 it belongs to one machine. `access.py` describes it. If it's missing or fails,
 the scripts stop before they open any session file, and `usage.json` stays as it
-was. A refresh also stops if every file is closed, because that most likely
-means the rules can't be trusted.
+was. A refresh also stops if there is no file to count prompts from, or if all
+of Claude's or all of Codex's are closed. Prompts are counted anew each time, so
+the page would show zero, and the rules have most likely failed.
 
 ## Tests
 

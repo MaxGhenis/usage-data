@@ -33,7 +33,7 @@ from access import openable
 
 def scan(workers=8):
     """{path: result} for every Codex session file, leaving the cache as it is."""
-    files = extract.session_files()["codex"]
+    files = extract._list_files(extract.CODEX_ROOTS)
     may_open = set(openable(files))
     with tempfile.TemporaryDirectory() as folder:
         cache, extract.CACHE_DB = extract.CACHE_DB, Path(folder) / "scan-cache.sqlite"

@@ -1,6 +1,7 @@
 """Files that no script may open: never opened, reported, earlier results kept."""
 
 import builtins
+import inspect
 import json
 import os
 import traceback
@@ -158,11 +159,63 @@ def test_without_working_rules_nothing_opens_or_is_written(home, opened, rules, 
     assert (home / "usage.json").read_text() == "the last good one"
 
 
-def test_nothing_is_published_when_every_file_is_closed(home, opened, rules):
-    rules.write_text("def closed(paths):\n    return set(paths)\n")
-    with pytest.raises(RuntimeError, match="every session file is closed"):
+def write_codex_prompts(home):
+    folder = home / ".codex/sessions"
+    folder.mkdir(parents=True)
+    (folder / "rollout.jsonl").write_text("".join(json.dumps(line) + "\n" for line in (
+        {"type": "session_meta", "payload": {"source": "cli"}},
+        {"type": "event_msg", "timestamp": "2026-10-01T10:00:00Z", "payload": {"type": "user_message"}})))
+
+
+@pytest.mark.parametrize("closed", ["", ".claude/", ".codex/"])
+def test_nothing_is_published_when_all_of_a_clients_prompts_are_closed(home, opened, rules, closed):
+    write_codex_prompts(home)
+    (home / ".claude/history.jsonl").write_text("{}\n")
+    assert build_usage.read_sessions(workers=1)[1]["2026-10-01"] == {"claude": 2, "codex": 1}
+    opened.clear()
+    # Files that hold only usage stay open in the last two cases.
+    rules.write_text(f"def closed(paths):\n    return {{p for p in paths if '/{closed}' in p}}\n")
+    with pytest.raises(RuntimeError, match="nothing is published"):
         build_usage.read_sessions(workers=1)
     assert not opened
+
+
+def test_nothing_is_published_without_a_prompt_source(home, opened):
+    extract.extract_daily(workers=1)
+    for path in (home / ".claude").rglob("*.jsonl"):
+        path.unlink()
+    opened.clear()
+    with pytest.raises(RuntimeError, match="nothing is published"):
+        build_usage.read_sessions(workers=1)
+    assert not opened
+
+
+def test_an_open_history_keeps_a_closed_sessions_prompts(home, rules):
+    (home / ".claude/history.jsonl").write_text(
+        json.dumps({"display": "hello", "timestamp": 1790848800000}) + "\n")
+    rules.write_text("def closed(paths):\n    return {p for p in paths if '/projects/' in p}\n")
+    _daily, prompts = build_usage.read_sessions(workers=1)
+    assert sum(day["claude"] for day in prompts.values()) == 1
+
+
+def test_a_closed_file_made_between_the_listings_is_counted(home, opened, rules, monkeypatch):
+    rules.write_text(CLOSE)
+    listing = extract.session_files
+
+    def then_a_new_session():
+        files = listing()
+        (home / ".claude/projects/closed/new.jsonl").write_text("{}\n")
+        return files
+
+    monkeypatch.setattr(build_usage, "session_files", then_a_new_session)
+    daily, _prompts = build_usage.read_sessions(workers=1)
+    assert daily.accounting["claude"]["closedFiles"] == 2
+    assert not [path for path in opened if "closed" in path]
+
+
+@pytest.mark.parametrize("run", [extract.extract_daily, build_usage.parse_real_user_prompts, lane_share.scan])
+def test_no_caller_can_bring_its_own_answer(run):
+    assert not {"files", "may_open"} & set(inspect.signature(run).parameters)
 
 
 def test_openable_keeps_the_order(rules):
