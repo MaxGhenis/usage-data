@@ -80,7 +80,7 @@ import sqlite3
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from datetime import date, datetime, timezone
-from functools import cmp_to_key
+from functools import cmp_to_key, lru_cache
 from pathlib import Path
 
 from access import openable
@@ -154,13 +154,15 @@ HUMAN_ORIGINS = {"human_direct", "human_delegated"}
 # ─────────────────────────────────────────────────────────
 # Pricing — public API list prices, $ per 1M tokens.
 # Anthropic rows: platform.claude.com/docs/en/about-claude/pricing
-# (model pricing table, read 2026-09-29). Claude 4.6+ bill the full 1M
-# context at these rates (no long-context premium). cache_read is the
-# cache-hit rate — 0.1x input, except 0.05x on Opus 5.5 and 0.025x on
-# Fable 5.1; cw5m/cw1h are prompt-cache write rates (1.25x / 2x input).
+# (model pricing table, read 2026-12-24). Claude 4.6+ bill the full 1M
+# context at these rates, except Haiku 5.5, whose rates for long prompts are
+# in LONG_PROMPT_RATES. "cached" is the cache-hit rate — 0.1x input, except
+# 0.05x on Opus 5.5 and 5.6, Sonnet 5.6, and Sonnet 5.5 since October 7,
+# 2026, and 0.025x on Fable 5.1 and 5.2; cw5m/cw1h are prompt-cache write
+# rates (1.25x / 2x input).
 # OpenAI rows: developers.openai.com/api/docs/pricing, each model's own
-# page under /api/docs/models, and /api/docs/changelog (read 2026-12-23).
-# PRICING retains launch rates for undated callers; OPENAI_RATE_CHANGES
+# page under /api/docs/models, and /api/docs/changelog (read 2026-12-24).
+# PRICING retains launch rates for undated callers; RATE_CHANGES
 # supplies later standard rates at UTC start of day. GPT-5.6's launch rates,
 # with cached input at 90% off, are in openai.com/index/gpt-5-6. OpenAI bills
 # cache writes at 1.25x input from GPT-5.6 on. Codex logs them only since
@@ -178,13 +180,17 @@ HUMAN_ORIGINS = {"human_direct", "human_delegated"}
 # ─────────────────────────────────────────────────────────
 PRICING = {
     # Anthropic
+    "claude-fable-5-2": {"input": 8.0,  "cached": 0.20, "output": 40.0, "cw5m": 10.0,  "cw1h": 16.0, "source": "Anthropic list"},
     "claude-fable-5-1": {"input": 10.0, "cached": 0.25, "output": 50.0, "cw5m": 12.50, "cw1h": 20.0, "source": "Anthropic list"},
     "claude-fable-5":   {"input": 10.0, "cached": 1.00, "output": 50.0, "cw5m": 12.50, "cw1h": 20.0, "source": "Anthropic list"},
+    "claude-opus-5-6":  {"input": 4.0,  "cached": 0.20, "output": 20.0, "cw5m": 5.00,  "cw1h": 8.0,  "source": "Anthropic list"},
     "claude-opus-5-5":  {"input": 4.0,  "cached": 0.20, "output": 20.0, "cw5m": 5.00,  "cw1h": 8.0,  "source": "Anthropic list"},
     "claude-opus-5":    {"input": 5.0,  "cached": 0.50, "output": 25.0, "cw5m": 6.25,  "cw1h": 10.0, "source": "Anthropic list"},
     "claude-opus-4-8":  {"input": 5.0,  "cached": 0.50, "output": 25.0, "cw5m": 6.25,  "cw1h": 10.0, "source": "Anthropic list"},
     # Fast mode (usage.speed == "fast"; scan_claude_file appends "-fast"):
     # 2x input/output, with the model's cache multipliers on top.
+    "claude-fable-5-2-fast": {"input": 16.0, "cached": 0.40, "output": 80.0, "cw5m": 20.0, "cw1h": 32.0, "source": "Anthropic list (fast mode)"},
+    "claude-opus-5-6-fast": {"input": 8.0,  "cached": 0.40, "output": 40.0, "cw5m": 10.0,  "cw1h": 16.0, "source": "Anthropic list (fast mode)"},
     "claude-opus-5-5-fast": {"input": 8.0,  "cached": 0.40, "output": 40.0, "cw5m": 10.0,  "cw1h": 16.0, "source": "Anthropic list (fast mode)"},
     "claude-opus-5-fast":   {"input": 10.0, "cached": 1.00, "output": 50.0, "cw5m": 12.50, "cw1h": 20.0, "source": "Anthropic list (fast mode)"},
     "claude-opus-4-8-fast": {"input": 10.0, "cached": 1.00, "output": 50.0, "cw5m": 12.50, "cw1h": 20.0, "source": "Anthropic list (fast mode)"},
@@ -195,13 +201,20 @@ PRICING = {
     "claude-opus-4-5":  {"input": 5.0,  "cached": 0.50, "output": 25.0, "cw5m": 6.25,  "cw1h": 10.0, "source": "Anthropic list"},
     "claude-opus-4-1":  {"input": 15.0, "cached": 1.50, "output": 75.0, "cw5m": 18.75, "cw1h": 30.0, "source": "Anthropic list"},
     "claude-opus-4":    {"input": 15.0, "cached": 1.50, "output": 75.0, "cw5m": 18.75, "cw1h": 30.0, "source": "Anthropic list"},
+    "claude-sonnet-5-6": {"input": 2.0, "cached": 0.10, "output": 10.0, "cw5m": 2.50,  "cw1h": 4.0,  "source": "Anthropic list"},
     "claude-sonnet-5-5": {"input": 2.0, "cached": 0.20, "output": 10.0, "cw5m": 2.50,  "cw1h": 4.0,  "source": "Anthropic list"},
     "claude-sonnet-5":  {"input": 2.0,  "cached": 0.20, "output": 10.0, "cw5m": 2.50,  "cw1h": 4.0,  "source": "Anthropic list"},
     "claude-sonnet-4-6": {"input": 3.0, "cached": 0.30, "output": 15.0, "cw5m": 3.75,  "cw1h": 6.0,  "source": "Anthropic list"},
     "claude-sonnet-4-5": {"input": 3.0, "cached": 0.30, "output": 15.0, "cw5m": 3.75,  "cw1h": 6.0,  "source": "Anthropic list"},
     "claude-sonnet-4":  {"input": 3.0,  "cached": 0.30, "output": 15.0, "cw5m": 3.75,  "cw1h": 6.0,  "source": "Anthropic list"},
+    "claude-haiku-5-5": {"input": 0.1,  "cached": 0.01, "output": 0.5,  "cw5m": 0.125, "cw1h": 0.2,  "source": "Anthropic list (prompts up to 100k tokens)"},
     "claude-haiku-4-5": {"input": 1.0,  "cached": 0.10, "output": 5.0,  "cw5m": 1.25,  "cw1h": 2.0,  "source": "Anthropic list"},
     # OpenAI
+    "gpt-6.3-astra":   {"input": 8.0,  "cached": 0.40, "output": 40.0, "source": "OpenAI list"},
+    "gpt-6.2-astra":   {"input": 8.0,  "cached": 0.40, "output": 40.0, "source": "OpenAI list"},
+    "gpt-6.2-sol":     {"input": 2.0,  "cached": 0.10, "output": 10.0, "source": "OpenAI list"},
+    "gpt-6.1-sol":     {"input": 2.0,  "cached": 0.10, "output": 10.0, "source": "OpenAI list"},
+    "gpt-6.1-terra":   {"input": 1.0,  "cached": 0.05, "output": 5.0,  "source": "OpenAI list"},
     "gpt-6-astra":     {"input": 10.0, "cached": 1.00, "output": 50.0, "source": "OpenAI list"},
     "gpt-6-sol":       {"input": 2.0,  "cached": 0.20, "output": 10.0, "source": "OpenAI list"},
     "gpt-6-luna":      {"input": 0.1,  "cached": 0.01, "output": 0.5,  "source": "OpenAI list"},
@@ -234,17 +247,28 @@ _GPT_5_6_SOL_CHANGES = [
     ("2026-08-21", {"input": 4.0, "cached": 0.40, "output": 20.0}),
     ("2026-11-30", {"input": 5.0, "cached": 0.50, "output": 30.0}),
 ]
-OPENAI_RATE_CHANGES = {
+# Sonnet 5.5's cut is in Anthropic's release notes for October 7, 2026: cache
+# reads "from $0.20 USD to $0.10 USD per million tokens", nothing else.
+RATE_CHANGES = {
+    "claude-sonnet-5-5": [("2026-10-07", {"cached": 0.10})],
     "gpt-5.6-sol": _GPT_5_6_SOL_CHANGES,
     "gpt-5.6": _GPT_5_6_SOL_CHANGES,
     "gpt-5.6-terra": [("2026-07-30", {"input": 2.0, "cached": 0.20, "output": 12.0})],
     "gpt-5.6-luna": [("2026-07-30", {"input": 0.2, "cached": 0.02, "output": 1.2})],
 }
 
+# Claude rates for a request whose prompt (input, cache reads and cache
+# writes) is longer than the limit: {tier: (limit, rates)}.
+LONG_PROMPT_RATES = {
+    "claude-haiku-5-5": (100_000, {"input": 0.5, "cached": 0.05, "output": 2.5,
+                                   "cw5m": 0.625, "cw1h": 1.0}),
+}
+
 LONG_CONTEXT_INPUT_THRESHOLD = 272_000
 _LONG_CONTEXT_TIERS = {
     "gpt-5.4", "gpt-5.5", "gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra",
     "gpt-5.6-luna", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna",
+    "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra",
 }
 
 # What may follow a tier key without changing the price: a provider date
@@ -277,6 +301,15 @@ def _pricing_day(usage_date: str | date | datetime | None) -> str | None:
     return ts.astimezone(timezone.utc).date().isoformat()
 
 
+@lru_cache(maxsize=None)
+def _price_tier(model: str) -> str | None:
+    """Most specific PRICING key that is the id up to a tier suffix."""
+    m = (model or "").lower()
+    tiers = [tier for tier in PRICING
+             if m.startswith(tier) and _TIER_SUFFIX.fullmatch(m[len(tier):])]
+    return max(tiers, key=len, default=None)
+
+
 def resolve_price(
     model: str,
     usage_date: str | date | datetime | None = None,
@@ -286,7 +319,7 @@ def resolve_price(
 
     Unknown ids — including a new version of a known family — return the
     "unpriced" sentinel rather than a neighbouring tier's rates. An event
-    date selects historical OpenAI rates; omitting it preserves launch
+    date selects the rates of that day; omitting it preserves launch
     rates for old callers. Long-context eligibility uses one request's
     total input (including cache hits), never a daily/cumulative sum.
 
@@ -294,20 +327,12 @@ def resolve_price(
     The GPT-5.4 and GPT-5.5 model pages still say "for the full session";
     the price page, which lists both models, is followed here.
     """
-    m = (model or "").lower()
-    best = None
-    for tier in PRICING:
-        if (
-            m.startswith(tier)
-            and _TIER_SUFFIX.fullmatch(m[len(tier):])
-            and (best is None or len(tier) > len(best))
-        ):
-            best = tier
+    best = _price_tier(model)
     if best:
         rates = PRICING[best]
         day = _pricing_day(usage_date)
         if day:
-            for effective_from, changed_rates in OPENAI_RATE_CHANGES.get(best, []):
+            for effective_from, changed_rates in RATE_CHANGES.get(best, []):
                 if day >= effective_from:
                     rates = {**rates, **changed_rates}
         if (
@@ -321,6 +346,9 @@ def resolve_price(
                 "cached": rates["cached"] * 2,
                 "output": rates["output"] * 1.5,
             }
+        limit, long_rates = LONG_PROMPT_RATES.get(best, (None, None))
+        if limit and request_input_tokens is not None and request_input_tokens > limit:
+            rates = {**rates, **long_rates}
         return rates
     return _UNPRICED
 
@@ -1425,8 +1453,16 @@ def dedupe_claude_rows(claude_results, origin_for_path):
 
 
 def aggregate_claude(picked, daily):
-    """Add each deduplicated request's vector to daily[day][origin]['claude']."""
+    """Add each deduplicated request's vector to daily[day][origin]['claude'].
+
+    A day's vector no longer shows how long each prompt was, so what a long
+    prompt costs on top of the ordinary rates is added up here.
+    """
+    surcharges = getattr(daily, "claude_surcharges", None)
     for day, origin, model, v in picked.values():
+        if surcharges is not None and _price_tier(model) in LONG_PROMPT_RATES:
+            surcharges[day][origin][model] += (
+                cost_usd(model, v, day, sum(v[:4])) - cost_usd(model, v, day))
         b = daily[day][origin]["claude"][model]
         for i in range(N_FIELDS):
             b[i] += v[i]
@@ -1444,6 +1480,7 @@ class DailyUsage(defaultdict):
     def __init__(self, *args, **kwargs):
         super().__init__(_new_day, *args, **kwargs)
         self.codex_costs = defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
+        self.claude_surcharges = defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
         self.accounting = {"codex": {"unresolvedFiles": 0, "unresolvedTokens": 0,
                                      "legacyCacheOnlyTokens": 0, "closedFiles": 0},
                            "claude": {"closedFiles": 0}}
@@ -1560,5 +1597,7 @@ def _merge_seed(daily):
         if seed_total > scanned_total:
             for o in ("human", "automated"):
                 daily[day][o]["claude"].clear()
+            # The ledger's day has no request sizes.
+            getattr(daily, "claude_surcharges", {}).pop(day, None)
             for (origin, model), v in seed_cells.items():
                 daily[day][origin]["claude"][model] = v

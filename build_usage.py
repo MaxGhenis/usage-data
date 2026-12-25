@@ -53,7 +53,7 @@ from extract import (
     HUMAN_ORIGINS,
     LOGPILE_DB,
     N_FIELDS,
-    OPENAI_RATE_CHANGES,
+    RATE_CHANGES,
     PRICING,
     connect_logpile_ro,
     cost_usd,
@@ -395,6 +395,11 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
                     if cost is None:
                         # Legacy cache rows lack request context sizes.
                         cost = cost_usd(model, v, day)
+                    if client == "claude":
+                        cost += (
+                            getattr(daily_usage, "claude_surcharges", {})
+                            .get(day, {}).get(group, {}).get(model, 0.0)
+                        )
                     b = row[group][client]
                     b["tokens"] += tokens
                     b["cost"] += cost
@@ -546,11 +551,12 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
         "pricing": {
             "note": (
                 "Costs computed at public API list prices (standard tier; "
-                "no Batch/Flex modifiers). Codex events use rates for their "
-                "UTC usage date, with announced changes effective at UTC "
-                "start of day, and OpenAI's long-context rates for each "
+                "no Batch/Flex modifiers). Usage is priced at the rates of its "
+                "UTC date, with announced changes effective at UTC start of "
+                "day. Codex requests also use OpenAI's long-context rates for each "
                 "request above 272,000 input tokens on GPT-5.4/5.5/5.6 and "
-                "GPT-6 tiers. Codex cache writes are priced as plain input. "
+                "GPT-6 to 6.3 tiers. Claude Haiku 5.5 requests with more than "
+                "100,000 input tokens use its higher rates for long prompts. Codex cache writes are priced as plain input. "
                 "Legacy cache rows without request context sizes use dated "
                 "short-context rates and are reported under accounting.codex. "
                 "Usage is dated to "
@@ -577,9 +583,9 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
             "initialRates": {
                 model: {field: PRICING[model][field]
                         for field in ("input", "cached", "output")}
-                for model in OPENAI_RATE_CHANGES
+                for model in RATE_CHANGES
             },
-            "rateChanges": OPENAI_RATE_CHANGES,
+            "rateChanges": RATE_CHANGES,
             "unpriced": unpriced,
         },
         "accounting": getattr(daily_usage, "accounting", {

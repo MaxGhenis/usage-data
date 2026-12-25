@@ -31,9 +31,14 @@ CHANGES = CUTS + [
     ("gpt-5.6", "2026-11-30", (4.0, .4, 20.0), (5.0, .5, 30.0)),
 ]
 
-# Standard rates on OpenAI's price and model pages, read 2026-12-23:
+# Standard rates on OpenAI's price and model pages, read 2026-12-24:
 # developers.openai.com/api/docs/pricing and /api/docs/models/<model>.
 OPENAI_PAGES = {
+    "gpt-6.3-astra": (8, .4, 40),
+    "gpt-6.2-astra": (8, .4, 40),
+    "gpt-6.2-sol": (2, .1, 10),
+    "gpt-6.1-sol": (2, .1, 10),
+    "gpt-6.1-terra": (1, .05, 5),
     "gpt-6-astra": (10, 1, 50),
     "gpt-6-sol": (2, .2, 10),
     "gpt-6-luna": (.1, .01, .5),
@@ -107,10 +112,12 @@ def test_gpt6_models_have_own_rates(model, expected):
 @pytest.mark.parametrize("model", [
     "gpt-5.4", "gpt-5.5", "gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra",
     "gpt-5.6-luna", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna",
+    "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra",
 ])
 def test_long_context_threshold_is_strict_and_per_request(model):
     short = _rates(model, "2026-09-28", 272_000)
     long = _rates(model, "2026-09-28", 272_001)
+    assert min(short) > 0
     assert long == tuple(v * m for v, m in zip(short, (2, 2, 1.5)))
     assert _rates(model, "2026-09-28", 10_000) == short
     assert _rates(model, "2026-09-28") == short
