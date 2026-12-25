@@ -596,11 +596,23 @@ def _session_stem(path):
     return Path(os.fspath(path).removesuffix(".zst")).stem
 
 
+_ZSTD_SAMPLE = bytes.fromhex("28b52ffd04581900006f6b0ad26083cb")  # "ok" and a newline
+
+
+@lru_cache(maxsize=None)
 def _zstd_binary():
+    """A zstd that works. A broken one would make every archive look damaged."""
     # launchd's PATH does not normally include Homebrew.
     binary = shutil.which("zstd") or shutil.which("zstd", path="/opt/homebrew/bin:/usr/local/bin")
     if not binary:
         raise RuntimeError("zstd is required to read compressed Codex sessions")
+    try:
+        sample = subprocess.run([binary, "-dcq"], input=_ZSTD_SAMPLE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=60).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        sample = None
+    if sample != b"ok\n":
+        raise RuntimeError("zstd does not work, so compressed Codex sessions cannot be read")
     return binary
 
 
@@ -621,7 +633,9 @@ def _session_text(path):
             raise RuntimeError("cannot start zstd to read compressed Codex sessions") from exc
         with decoder:
             yield decoder.stdout
-        if decoder.returncode:
+            # Closing the pipe early makes a sound decoder fail too.
+            left_early = bool(decoder.stdout.read(1))
+        if decoder.returncode and not left_early:
             # Never expose a session name in the refresh log.
             warnings.warn("zstd could not decode a complete session; keeping any prior scan")
             raise OSError("incomplete compressed session")
@@ -716,7 +730,7 @@ def scan_codex_file(path: str):
     except OSError:
         return None
     if not events and session_id is None:
-        return None
+        return {}  # readable, but it holds no session
 
     parent_ids.discard(session_id)
     history_base = own_meta.get("history_base")
@@ -1152,6 +1166,7 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open
         try:
             st = os.stat(p)
         except OSError:
+            on_disk.discard(p)  # gone since the listing: serve its last scan
             continue
         if closed is not None and p not in may_open:
             closed.add(p)
@@ -1174,12 +1189,10 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open
             for (p, size, mtime), res in zip(
                 todo, ex.map(scan_fn, [t[0] for t in todo], chunksize=16)
             ):
-                if res is None and p.endswith(".jsonl.zst"):
-                    # Discard even a valid-looking prefix. Retry on the next scan.
+                if res is None:
+                    # Unreadable or incomplete: keep the last scan and retry on the next run.
                     on_disk.discard(p)
                     continue
-                if res is None:
-                    res = {}
                 results[p] = res
                 con.execute(
                     "INSERT OR REPLACE INTO files "
@@ -1190,6 +1203,8 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open
                      json.dumps({k: v for k, v in res.items() if k != "events"}), algo),
                 )
                 res["_cache"] = {"algo": algo, "present": True}
+                if len(results) % 200 == 0:
+                    con.commit()  # a run that is cut off keeps what it has read
         con.commit()
 
     # Rotated/archived files: keep cached results, marked absent.

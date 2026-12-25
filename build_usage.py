@@ -203,18 +203,17 @@ def _count_prompts(files, may_open):
             cc_per_day_history.get(day, 0), cc_per_day_projects.get(day, 0)
         )
 
-    seen = set()
-    for fp in sorted(cx_files, key=lambda path: path.endswith(".zst")):
+    fullest = {}  # {file stem: counts}. Of two files of one session, a cut-off one shows fewer.
+    for fp in cx_files:
         stem = _session_stem(fp)
-        if stem in seen:
-            continue
         try:
             with _session_text(fp) as f:
                 counts = _codex_prompt_counts(f)
         except OSError:
             continue
-        # A damaged archive can produce valid lines before the decoder fails.
-        seen.add(stem)
+        if sum(counts.values()) > sum(fullest.get(stem, {}).values()):
+            fullest[stem] = counts
+    for counts in fullest.values():
         for day, count in counts.items():
             daily[day]["codex"] += count
 

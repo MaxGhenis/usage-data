@@ -22,12 +22,16 @@ def convert_v3(stem, result):
     # v3 accumulated references from every session_meta in parent_ids. Only
     # the first line supplied ccusage_parent_id. Sorting loses that distinction.
     parent = old.get("ccusage_parent_id")
+    # A reverted thread goes on in <thread>_<file id>, from the earlier file's counter.
+    continues = bool(parents) or (bool(thread) and f"{thread}_" in stem)
     stream = []
     for event in result["token_stream"]:
         # The remaining v3 fields are pairs (reasoning, total) for ccusage.
         # Neither is a line ordinal. Both versions use (input, cached, output).
-        ts, model, total, last, reset, replay, native = event[:7]
-        place = extract.COPIED if replay else extract.OWN if native else extract.OPEN
+        ts, model, total, last, reset, _replay, native = event[:7]
+        # A replay flag is no proof of a copy: a fork without a dated turn has it on its own
+        # requests too. Left open, they are compared with the parent's counters.
+        place = extract.OWN if native else extract.OPEN
         stream.append([ts, model, total, last, reset, place, None])
     return {
         "token_stream": stream,
@@ -39,8 +43,8 @@ def convert_v3(stem, result):
             "created_at": old.get("created_at"),
             "parent_id": parent,
             "parent_ids": parents,
-            "continues": bool(parents),
-            "begins_with_copy": stream[0][5] == extract.COPIED,
+            "continues": continues,
+            "begins_with_copy": bool(result["token_stream"][0][5]),
             "identified": bool(thread) and (thread in stem or (
                 old.get("ccusage_session_id") == thread and not extract._UUID.search(stem))),
         },
@@ -58,7 +62,9 @@ def import_history(source, target):
     with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as src, \
             closing(sqlite3.connect(target.as_uri() + "?mode=rw", uri=True)) as dst, dst:
         candidates = dst.execute("""
-            SELECT path, stem FROM files AS old
+            SELECT path, stem,
+                   (SELECT MAX(size) FROM files WHERE client='codex' AND stem=old.stem)
+            FROM files AS old
             WHERE client='codex' AND present=0 AND algo<5
               AND NOT EXISTS (
                 SELECT 1 FROM files AS newer
@@ -66,16 +72,18 @@ def import_history(source, target):
                   AND (newer.present=1 OR newer.algo>=5)
               )
         """).fetchall()
-        for path, stem in candidates:
+        for path, stem, longest in candidates:
             # A move between homes changes the path. Only use a different
             # path when the stem identifies a single saved stream.
             rows = src.execute("""
-                SELECT path, result FROM files
+                SELECT path, result, size FROM files
                 WHERE client='codex' AND algo=3 AND stem=?
                 ORDER BY path=? DESC LIMIT 2
             """, (stem, path)).fetchall()
             if not rows or (len(rows) > 1 and rows[0][0] != path):
                 continue
+            if rows[0][2] < longest:
+                continue  # the session went on after the September scan
             result = json.loads(rows[0][1])
             if not result.get("token_stream"):
                 continue

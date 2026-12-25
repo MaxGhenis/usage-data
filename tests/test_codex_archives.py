@@ -1,8 +1,11 @@
 """Generated Codex files, their archived copies and the cache."""
 
 import json
+import os
 import shutil
 import subprocess
+import warnings
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -10,6 +13,17 @@ import pytest
 import build_usage
 import extract
 from test_codex_inheritance import MODEL, context, metadata, scan, token, total_daily
+
+
+@pytest.fixture(autouse=True)
+def forget_decoder():
+    extract._zstd_binary.cache_clear()
+    yield
+    extract._zstd_binary.cache_clear()
+
+
+def prompt(ts="2026-07-02T01:01:02Z"):
+    return {"type": "event_msg", "timestamp": ts, "payload": {"type": "user_message"}}
 
 
 def archive(path):
@@ -40,6 +54,7 @@ def test_archive_replaces_old_scan_and_keeps_origin_and_prompts(tmp_path, monkey
     assert build_usage.parse_real_user_prompts()["2026-07-02"]["codex"] == 1
     path.unlink()
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    extract._zstd_binary.cache_clear()
     assert extract.scan_codex_file(str(compressed)) == result
     assert build_usage.parse_real_user_prompts()["2026-07-02"]["codex"] == 1
     con = extract._cache_conn()
@@ -88,3 +103,103 @@ def test_missing_decoder_fails_for_usage_and_prompts(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="zstd"):
         build_usage._count_prompts(files, {str(path)})
     assert not build_usage._count_prompts(files, set())
+
+
+@pytest.mark.parametrize("script", ["exit 1", "kill -ABRT $$", "exit 0"])
+def test_broken_decoder_stops_usage_and_prompts(tmp_path, monkeypatch, script):
+    path = tmp_path / "one.jsonl"
+    scan(path, [metadata("one"), context(), token([100, 40, 20], [100, 40, 20]), prompt()])
+    compressed = str(archive(path))
+    broken = tmp_path / "zstd"
+    broken.write_text(f"#!/bin/sh\n{script}\n")
+    broken.chmod(0o755)
+    monkeypatch.setattr(shutil, "which", lambda *a, **kw: str(broken))
+    with pytest.raises(RuntimeError, match="zstd"):
+        extract.scan_codex_file(compressed)
+    with pytest.raises(RuntimeError, match="zstd"):
+        build_usage._count_prompts(([], [], [compressed]), {compressed})
+
+
+def test_leaving_a_sound_archive_early_is_no_damage(tmp_path):
+    # An automated session is left after its first line, whatever follows. This one is far longer
+    # than a pipe holds, so the decoder is still writing at that moment.
+    path = tmp_path / "one.jsonl"
+    header = {"type": "session_meta", "timestamp": "2026-07-02T01:00:00Z",
+              "payload": {"id": "one", "source": "exec"}}
+    scan(path, [header, *({**prompt(), "filler": os.urandom(400).hex()} for _ in range(1000))])
+    compressed = str(archive(path))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for _ in range(10):
+            assert not build_usage._count_prompts(([], [], [compressed]), {compressed})
+
+
+@pytest.mark.parametrize("kept", [0, 20, None])
+def test_a_cut_off_plain_copy_does_not_hide_the_archives_prompts(tmp_path, kept):
+    path = tmp_path / "one.jsonl"
+    scan(path, [metadata("one"), context(), prompt(), prompt(), prompt()])
+    compressed = archive(path)
+    path.write_bytes(path.read_bytes()[:kept])
+    files = [str(path), str(compressed)]
+    for order in (files, files[::-1]):
+        assert build_usage._count_prompts(([], [], order), set(files))["2026-07-02"]["codex"] == 3
+
+
+def test_a_file_that_goes_during_a_scan_keeps_its_last_result(tmp_path, monkeypatch):
+    monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "cache.sqlite")
+    monkeypatch.setattr(extract, "ProcessPoolExecutor", ThreadPoolExecutor)
+    path = tmp_path / "one.jsonl"
+    lines = [metadata("one"), context(), token([100, 40, 20], [100, 40, 20])]
+    scan(path, lines)
+    con = extract._cache_conn()
+    cached(con, [str(path)])
+    path.unlink()  # Codex compressed it after the listing
+    seen = [cached(con, [str(path)])]
+    scan(path, [*lines, context()])
+
+    def goes_now(name):
+        os.unlink(name)
+        return extract.scan_codex_file(name)
+    seen.append(extract._scan_with_cache(con, "codex", [str(path)], goes_now, workers=1,
+                                         algo=extract.CODEX_SCAN_ALGO, may_open={str(path)}))
+    for results in seen:
+        daily = extract.DailyUsage()
+        extract.aggregate_codex(results, daily, {})
+        assert total_daily(daily) == [60, 0, 0, 40, 20]
+    con.close()
+
+
+def test_an_archive_without_a_session_is_read_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "cache.sqlite")
+    monkeypatch.setattr(extract, "ProcessPoolExecutor", ThreadPoolExecutor)
+    path, reads = tmp_path / "one.jsonl", []
+    path.write_text("")
+    compressed = str(archive(path))
+    con = extract._cache_conn()
+    for _ in range(3):
+        extract._scan_with_cache(
+            con, "codex", [compressed], lambda p: reads.append(p) or extract.scan_codex_file(p),
+            workers=1, algo=extract.CODEX_SCAN_ALGO, may_open={compressed})
+    assert len(reads) == 1
+    con.close()
+
+
+def test_a_scan_that_is_cut_off_keeps_what_it_has_read(tmp_path, monkeypatch):
+    monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "cache.sqlite")
+    monkeypatch.setattr(extract, "ProcessPoolExecutor", ThreadPoolExecutor)
+    files = [tmp_path / f"{i:03d}.jsonl" for i in range(250)]
+    for path in files:
+        path.touch()
+
+    def stops_at_the_end(name):
+        if name == str(files[-1]):
+            raise RuntimeError("cut off")
+        return {}
+    con = extract._cache_conn()
+    with pytest.raises(RuntimeError, match="cut off"):
+        extract._scan_with_cache(con, "codex", [str(p) for p in files], stops_at_the_end,
+                                 workers=1, algo=1, may_open={str(p) for p in files})
+    con.close()
+    con = extract._cache_conn()
+    assert con.execute("SELECT count(*) FROM files").fetchone() == (200,)
+    con.close()
