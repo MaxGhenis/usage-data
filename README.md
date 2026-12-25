@@ -222,6 +222,14 @@ was. A refresh also stops if there is no file to count prompts from, or if all
 of Claude's or all of Codex's are closed. Prompts are counted anew each time, so
 the page would show zero, and the rules have most likely failed.
 
+## Compressed Codex sessions
+
+The usage and prompt readers accept both JSONL and zstd-compressed JSONL.
+Install the `zstd` executable on the refresh machine. The readers search PATH
+and the standard Homebrew locations so launchd can find it. A missing decoder
+stops the refresh. A broken archive keeps its last good scan and is retried
+on the next run. The two extensions share one session name.
+
 ## Tests
 
 ```bash
