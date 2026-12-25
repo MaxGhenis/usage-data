@@ -61,40 +61,46 @@ def import_history(source, target):
     # mode=rw requires a pre-existing target. A typo cannot start a new cache.
     with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as src, \
             closing(sqlite3.connect(target.as_uri() + "?mode=rw", uri=True)) as dst, dst:
-        candidates = dst.execute("""
-            SELECT path, stem,
-                   (SELECT MAX(size) FROM files WHERE client='codex' AND stem=old.stem)
-            FROM files AS old
-            WHERE client='codex' AND present=0 AND algo<5
-              AND NOT EXISTS (
-                SELECT 1 FROM files AS newer
-                WHERE newer.client='codex' AND newer.stem=old.stem
-                  AND (newer.present=1 OR newer.algo>=5)
-              )
-        """).fetchall()
-        for path, stem, longest in candidates:
-            # A move between homes changes the path. Only use a different
-            # path when the stem identifies a single saved stream.
-            rows = src.execute("""
-                SELECT path, result, size FROM files
-                WHERE client='codex' AND algo=3 AND stem=?
-                ORDER BY path=? DESC LIMIT 2
-            """, (stem, path)).fetchall()
-            if not rows or (len(rows) > 1 and rows[0][0] != path):
-                continue
-            if rows[0][2] < longest:
-                continue  # the session went on after the September scan
-            result = json.loads(rows[0][1])
-            if not result.get("token_stream"):
-                continue
-            converted = convert_v3(stem, result)
-            # Force a fresh scan if the original ever returns. v3 didn't
-            # save the turn ids or ordinals a v5 scan would recover.
-            dst.execute("""
-                UPDATE files SET result=?, algo=5, size=-1
-                WHERE path=? AND client='codex' AND present=0 AND algo<5
-            """, (json.dumps(converted, separators=(",", ":")), path))
-        return dst.total_changes
+        return import_rows(src, dst)
+
+
+def import_rows(src, dst):
+    """import_history() on open databases, without the commit."""
+    before = dst.total_changes
+    candidates = dst.execute("""
+        SELECT path, stem,
+               (SELECT MAX(size) FROM files WHERE client='codex' AND stem=old.stem)
+        FROM files AS old
+        WHERE client='codex' AND present=0 AND algo<5
+          AND NOT EXISTS (
+            SELECT 1 FROM files AS newer
+            WHERE newer.client='codex' AND newer.stem=old.stem
+              AND (newer.present=1 OR newer.algo>=5)
+          )
+    """).fetchall()
+    for path, stem, longest in candidates:
+        # A move between homes changes the path. Only use a different
+        # path when the stem identifies a single saved stream.
+        rows = src.execute("""
+            SELECT path, result, size FROM files
+            WHERE client='codex' AND algo=3 AND stem=?
+            ORDER BY path=? DESC LIMIT 2
+        """, (stem, path)).fetchall()
+        if not rows or (len(rows) > 1 and rows[0][0] != path):
+            continue
+        if rows[0][2] < longest:
+            continue  # the session went on after the September scan
+        result = json.loads(rows[0][1])
+        if not result.get("token_stream"):
+            continue
+        converted = convert_v3(stem, result)
+        # Force a fresh scan if the original ever returns. v3 didn't
+        # save the turn ids or ordinals a v5 scan would recover.
+        dst.execute("""
+            UPDATE files SET result=?, algo=5, size=-1
+            WHERE path=? AND client='codex' AND present=0 AND algo<5
+        """, (json.dumps(converted, separators=(",", ":")), path))
+    return dst.total_changes - before
 
 
 def main():
