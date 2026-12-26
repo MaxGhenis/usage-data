@@ -46,7 +46,8 @@ import sys
 import urllib.request
 from datetime import datetime, date, timedelta, timezone
 from pathlib import Path
-from collections import defaultdict
+from collections import Counter, defaultdict
+from itertools import chain
 
 from access import openable
 from extract import (
@@ -58,6 +59,9 @@ from extract import (
     connect_logpile_ro,
     cost_usd,
     _extract_daily,
+    _list_files,
+    _session_stem,
+    _session_text,
     resolve_price,
     session_files,
 )
@@ -91,14 +95,8 @@ def prompt_files():
         str(Path.home() / ".claude" / "projects" / "**" / "*.jsonl"),
         recursive=True,
     )
-    codex = sorted(
-        glob.glob(
-            str(Path.home() / ".codex" / "sessions" / "**" / "*.jsonl"),
-            recursive=True,
-        )
-    ) + sorted(
-        glob.glob(str(Path.home() / ".codex" / "archived_sessions" / "*.jsonl"))
-    )
+    codex = sorted(_list_files([Path.home() / ".codex" / folder
+                                 for folder in ("sessions", "archived_sessions")]))
     return [str(history)] if history.exists() else [], claude, codex
 
 
@@ -205,76 +203,69 @@ def _count_prompts(files, may_open):
             cc_per_day_history.get(day, 0), cc_per_day_projects.get(day, 0)
         )
 
+    fullest = {}  # {file stem: counts}. Of two files of one session, a cut-off one shows fewer.
     for fp in cx_files:
+        stem = _session_stem(fp)
         try:
-            with open(fp, encoding="utf-8", errors="replace") as f:
-                lines = f.readlines()
-            if not lines:
-                continue
-            try:
-                first = json.loads(lines[0])
-            except json.JSONDecodeError:
-                continue
-            is_new_format = first.get("type") == "session_meta"
-            if is_new_format:
-                source = first.get("payload", {}).get("source")
-                if isinstance(source, dict) or source == "exec":
-                    continue
-                for line in lines:
-                    if not line.strip():
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if (
-                        obj.get("type") == "event_msg"
-                        and obj.get("payload", {}).get("type") == "user_message"
-                    ):
-                        ts = obj.get("timestamp", "")
-                        try:
-                            d = datetime.fromisoformat(ts.replace("Z", "+00:00")).date()
-                        except Exception:
-                            continue
-                        daily[d.isoformat()]["codex"] += 1
-            else:
-                try:
-                    session_d = datetime.fromisoformat(
-                        first.get("timestamp", "").replace("Z", "+00:00")
-                    ).date()
-                except Exception:
-                    continue
-                for line in lines:
-                    if not line.strip():
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if obj.get("type") != "message" or obj.get("role") != "user":
-                        continue
-                    content = obj.get("content", [])
-                    is_wrapper = False
-                    has_text = False
-                    if isinstance(content, list):
-                        for c in content:
-                            if not isinstance(c, dict):
-                                continue
-                            txt = c.get("text", "")
-                            if txt.startswith("<environment_context>") or txt.startswith(
-                                "<user_instructions>"
-                            ):
-                                is_wrapper = True
-                                break
-                            if txt.strip():
-                                has_text = True
-                    if is_wrapper or not has_text:
-                        continue
-                    daily[session_d.isoformat()]["codex"] += 1
+            with _session_text(fp) as f:
+                counts = _codex_prompt_counts(f)
         except OSError:
             continue
+        if sum(counts.values()) > sum(fullest.get(stem, {}).values()):
+            fullest[stem] = counts
+    for counts in fullest.values():
+        for day, count in counts.items():
+            daily[day]["codex"] += count
 
     return daily
+
+
+def _codex_prompt_counts(lines):
+    """Count one session in a single pass, even for large archives."""
+    counts = Counter()
+    try:
+        header = next(lines)
+        first = json.loads(header)
+    except (StopIteration, json.JSONDecodeError):
+        return counts
+    modern = first.get("type") == "session_meta"
+    if modern:
+        source = first.get("payload", {}).get("source")
+        if isinstance(source, dict) or source == "exec":
+            return counts
+    else:
+        # In the original format, the session date applies to every message.
+        try:
+            session_day = datetime.fromisoformat(
+                first["timestamp"].replace("Z", "+00:00")).date().isoformat()
+        except (KeyError, AttributeError, ValueError):
+            return counts
+
+    for line in chain((header,), lines):
+        if modern and '"user_message"' not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if modern:
+            if (obj.get("type") != "event_msg"
+                    or obj.get("payload", {}).get("type") != "user_message"):
+                continue
+            try:
+                day = datetime.fromisoformat(obj["timestamp"].replace("Z", "+00:00")).date()
+            except (KeyError, AttributeError, ValueError):
+                continue
+            counts[day.isoformat()] += 1
+        elif obj.get("type") == "message" and obj.get("role") == "user":
+            content = obj.get("content")
+            if isinstance(content, list):
+                texts = [c.get("text", "") for c in content if isinstance(c, dict)]
+                if (any(t.strip() for t in texts)
+                        and not any(t.startswith(("<environment_context>", "<user_instructions>"))
+                                    for t in texts)):
+                    counts[session_day] += 1
+    return counts
 
 
 # ─────────────────────────────────────────────────────────

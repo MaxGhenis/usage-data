@@ -76,9 +76,13 @@ import glob
 import json
 import os
 import re
+import shutil
 import sqlite3
+import subprocess
+import warnings
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from functools import cmp_to_key, lru_cache
 from pathlib import Path
@@ -588,6 +592,55 @@ def _line_number(line):
         return None
 
 
+def _session_stem(path):
+    return Path(os.fspath(path).removesuffix(".zst")).stem
+
+
+_ZSTD_SAMPLE = bytes.fromhex("28b52ffd04581900006f6b0ad26083cb")  # "ok" and a newline
+
+
+@lru_cache(maxsize=None)
+def _zstd_binary():
+    """A zstd that works. A broken one would make every archive look damaged."""
+    # launchd's PATH does not normally include Homebrew.
+    binary = shutil.which("zstd") or shutil.which("zstd", path="/opt/homebrew/bin:/usr/local/bin")
+    if not binary:
+        raise RuntimeError("zstd is required to read compressed Codex sessions")
+    try:
+        sample = subprocess.run([binary, "-dcq"], input=_ZSTD_SAMPLE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=60).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        sample = None
+    if sample != b"ok\n":
+        raise RuntimeError("zstd does not work, so compressed Codex sessions cannot be read")
+    return binary
+
+
+@contextmanager
+def _session_text(path):
+    """Stream an approved file. A decoder can emit valid lines before failing."""
+    if not os.fspath(path).endswith(".jsonl.zst"):
+        with open(path, encoding="utf-8", errors="replace") as source:
+            yield source
+        return
+
+    with open(path, "rb") as source:
+        try:
+            decoder = subprocess.Popen(
+                [_zstd_binary(), "-dcq"], stdin=source, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace")
+        except OSError as exc:
+            raise RuntimeError("cannot start zstd to read compressed Codex sessions") from exc
+        with decoder:
+            yield decoder.stdout
+            # Closing the pipe early makes a sound decoder fail too.
+            left_early = bool(decoder.stdout.read(1))
+        if decoder.returncode and not left_early:
+            # Never expose a session name in the refresh log.
+            warnings.warn("zstd could not decode a complete session; keeping any prior scan")
+            raise OSError("incomplete compressed session")
+
+
 def scan_codex_file(path: str):
     """Scan metadata and token counters, retaining no prompts or messages.
 
@@ -606,7 +659,7 @@ def scan_codex_file(path: str):
     events = []
     before = line = ""
     try:
-        with open(path, "r", errors="replace") as f:
+        with _session_text(path) as f:
             for i, text in enumerate(f):
                 before, line = line, text
                 if not any(marker in line for marker in (
@@ -677,7 +730,7 @@ def scan_codex_file(path: str):
     except OSError:
         return None
     if not events and session_id is None:
-        return None
+        return {}  # readable, but it holds no session
 
     parent_ids.discard(session_id)
     history_base = own_meta.get("history_base")
@@ -713,7 +766,7 @@ def scan_codex_file(path: str):
             return OWN
         return by_turn(i)
 
-    stem = Path(path).stem  # Codex names a file after its thread
+    stem = _session_stem(path)  # Codex names a file after its thread
     default_model = first_model or _fallback_codex_model(
         _utc_day(events[0][1]) if events else "")
     end = _line_number(line)
@@ -950,6 +1003,11 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
                 if i < own_from and not settled:
                     doubts.add("parent_stream_incomplete" if parent_known
                                else "parent_stream_unavailable")
+                # v3 found a native turn by comparing whole-second clocks.
+                # It lacked turn ids and ordinals. Retain the request and
+                # disclose where a child's ownership rests on that evidence.
+                if meta.get("imported_v3") and continues and place == OWN:
+                    doubts.add("unverified_v3_turn")
                 if not continues and place == COPIED:
                     doubts.add("turn_older_than_thread")
                 if not meta.get("identified", True):
@@ -1071,13 +1129,13 @@ def _cache_conn():
     return con
 
 
-def _list_files(roots):
+def _list_files(roots, *, compressed=True):
     out = []
     for root in roots:
         if root.is_dir():
             for dirpath, _dn, filenames in os.walk(root):
                 for fn in filenames:
-                    if fn.endswith(".jsonl"):
+                    if fn.endswith(".jsonl") or (compressed and fn.endswith(".jsonl.zst")):
                         out.append(os.path.join(dirpath, fn))
     return out
 
@@ -1108,6 +1166,7 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open
         try:
             st = os.stat(p)
         except OSError:
+            on_disk.discard(p)  # gone since the listing: serve its last scan
             continue
         if closed is not None and p not in may_open:
             closed.add(p)
@@ -1131,17 +1190,21 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open
                 todo, ex.map(scan_fn, [t[0] for t in todo], chunksize=16)
             ):
                 if res is None:
-                    res = {}
+                    # Unreadable or incomplete: keep the last scan and retry on the next run.
+                    on_disk.discard(p)
+                    continue
                 results[p] = res
                 con.execute(
                     "INSERT OR REPLACE INTO files "
                     "(path, stem, client, size, mtime, present, result, algo) "
                     "VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
                     # Reconciliation derives a Codex file's requests anew each time.
-                    (p, Path(p).stem, client, size, mtime,
+                    (p, _session_stem(p), client, size, mtime,
                      json.dumps({k: v for k, v in res.items() if k != "events"}), algo),
                 )
                 res["_cache"] = {"algo": algo, "present": True}
+                if len(results) % 200 == 0:
+                    con.commit()  # a run that is cut off keeps what it has read
         con.commit()
 
     # Rotated/archived files: keep cached results, marked absent.
@@ -1179,7 +1242,7 @@ def _codex_files(results):
         thread = result.get("meta", {}).get("session_id")
         return (bool(cache.get("present", os.path.exists(path))),
                 cache.get("algo", CODEX_SCAN_ALGO if stream else 0),
-                bool(thread) and thread in Path(path).stem,
+                bool(thread) and thread in _session_stem(path),
                 len(stream))
 
     def tokens(_path, result):
@@ -1188,7 +1251,7 @@ def _codex_files(results):
 
     def content(path, result):
         return json.dumps({k: v for k, v in result.items() if not k.startswith("_")},
-                          sort_keys=True), Path(path).stem
+                          sort_keys=True), _session_stem(path)
 
     def better_first(a, b):
         # Moved homes leave many duplicate cache paths. Usually availability
@@ -1201,11 +1264,11 @@ def _codex_files(results):
         return 0
 
     # Scans before v3 kept no thread id. Their rows go with the file of that name.
-    named = {Path(path).stem: result["meta"]["session_id"] for path, result in results.items()
+    named = {_session_stem(path): result["meta"]["session_id"] for path, result in results.items()
              if result.get("meta", {}).get("session_id")}
     threads = defaultdict(list)
     for path, result in results.items():
-        thread, stem = result.get("meta", {}).get("session_id"), Path(path).stem
+        thread, stem = result.get("meta", {}).get("session_id"), _session_stem(path)
         if thread or result.get("daily") or result.get("token_stream"):
             threads[thread or named.get(stem, stem)].append((path, result))
     files = {}
@@ -1215,7 +1278,7 @@ def _codex_files(results):
             copies = sorted(copies, key=cmp_to_key(better_first))
         seen, totals = set(), {}  # counters so far, and {stem: their totals}
         for path, result in copies:
-            stem, counters, repeated = Path(path).stem, [], 0
+            stem, counters, repeated = _session_stem(path), [], 0
             if len(copies) > 1:
                 counters = [(event[0], tuple(event[2])) for event in result.get("token_stream", [])]
                 repeated = next((i for i in range(len(counters), 0, -1)
@@ -1302,7 +1365,7 @@ def reconcile_codex_results(results):
         thread = result.get("meta", {}).get("session_id")
         if thread and "token_stream" in result and result["meta"].get("identified", True):
             by_id[thread].append(result)
-            by_file[_codex_file_id(Path(path).stem, result["meta"])].append(result)
+            by_file[_codex_file_id(_session_stem(path), result["meta"])].append(result)
     reconciled = {}
     for label, (path, result, repeated) in files.items():
         # Old cache-only rows cannot be repaired from absent source bytes.
@@ -1496,7 +1559,7 @@ def aggregate_codex(results, daily, origin_map):
     accounting = getattr(daily, "accounting", {}).get("codex")
     costs = getattr(daily, "codex_costs", None)
     for path, result in reconciled.values():
-        origin = _codex_origin(Path(path).stem, result.get("meta"), origin_map)
+        origin = _codex_origin(_session_stem(path), result.get("meta"), origin_map)
         cache = result.get("_cache", {})
         cache_only = cache.get("present") is False
         legacy = cache_only and (
@@ -1528,7 +1591,8 @@ def aggregate_codex(results, daily, origin_map):
 
 def session_files():
     """{client: paths} of every session file that holds usage."""
-    return {"codex": _list_files(CODEX_ROOTS), "claude": _list_files([CLAUDE_ROOT])}
+    return {"codex": _list_files(CODEX_ROOTS),
+            "claude": _list_files([CLAUDE_ROOT], compressed=False)}
 
 
 def extract_daily(workers: int = 8):

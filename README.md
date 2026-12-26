@@ -113,8 +113,8 @@ content, no file paths, no project names.
     `.git`, `plugins`, `skills`, `logs` and `tmp`. It doesn't look for more
     session folders inside one it has found, but it reads every session file
     in there.
-  - Only `.jsonl` files are read. Codex can be set to compress old sessions
-    to `.jsonl.zst`; those keep their last cached result, if there is one.
+  - Both `.jsonl` files and the `.jsonl.zst` archives that Codex makes of old
+    sessions are read (see "Compressed Codex sessions").
 - **Human or automated** comes from [Logpile](https://logpile.ai)'s
   classification of where each session started. Sessions that Logpile doesn't
   know, which can include those in the lane homes, are classed by their own
@@ -221,6 +221,14 @@ the scripts stop before they open any session file, and `usage.json` stays as it
 was. A refresh also stops if there is no file to count prompts from, or if all
 of Claude's or all of Codex's are closed. Prompts are counted anew each time, so
 the page would show zero, and the rules have most likely failed.
+
+## Compressed Codex sessions
+
+The usage and prompt readers accept both JSONL and zstd-compressed JSONL.
+Install the `zstd` executable on the refresh machine. The readers search PATH
+and the standard Homebrew locations so launchd can find it. A missing or broken
+decoder stops the refresh and leaves the last page up. A broken archive keeps its last good scan and is retried
+on the next run. The two extensions share one session name.
 
 ## Tests
 
