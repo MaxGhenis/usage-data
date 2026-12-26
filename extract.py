@@ -1064,6 +1064,24 @@ def _cache_conn():
                algo INTEGER NOT NULL DEFAULT 1
            )"""
     )
+    # Prompts, counted in build_usage.py: in each file as last read, and the most each day has had.
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS prompt_files (
+               path TEXT PRIMARY KEY,
+               size INTEGER NOT NULL,
+               mtime REAL NOT NULL,
+               algo INTEGER NOT NULL,
+               days TEXT NOT NULL
+           ) WITHOUT ROWID"""
+    )
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS prompt_days (
+               client TEXT NOT NULL,
+               day TEXT NOT NULL,
+               prompts INTEGER NOT NULL,
+               PRIMARY KEY (client, day)
+           ) WITHOUT ROWID"""
+    )
     if "algo" not in {r[1] for r in con.execute("PRAGMA table_info(files)")}:
         con.execute("ALTER TABLE files ADD COLUMN algo INTEGER NOT NULL DEFAULT 1")
         con.commit()
