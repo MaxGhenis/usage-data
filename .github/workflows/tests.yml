@@ -1,0 +1,60 @@
+name: scratch tests
+on: { push: { branches: ["scratch/**"] } }
+permissions: { contents: read }
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy: { fail-fast: false, matrix: { include: [{os: ubuntu-latest, py: "3.9"}, {os: ubuntu-latest, py: "3.14"}, {os: macos-latest, py: "3.14"}] } }
+    steps:
+      - uses: actions/checkout@v5
+        with: { fetch-depth: 0 }
+      - uses: astral-sh/setup-uv@v7
+      - run: uv run --no-project --python ${{ matrix.py }} --with pytest --with hypothesis --with pytest-xdist python -m pytest -q -n 4
+  undo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with: { fetch-depth: 0 }
+      - uses: astral-sh/setup-uv@v7
+      - run: |
+          python3 - <<'PY'
+          import re, subprocess
+          s = open("build_usage.py").read()
+          cases = {
+            "a day can fall": (" WHERE excluded.prompts > prompts", ""),
+            "only this run's days count": ("for client, day, n in con.execute(\"SELECT client, day, prompts FROM prompt_days\"):", "for client, day, n in [(c, d, n) for c, days in found.items() for d, n in days.items()]:"),
+            "always reads every file": ("if known == _version(stat):", "if False:"),
+            "never reads a changed file": ("if known == _version(stat):", "if known:"),
+            "ignores the rule's number": ("if known == _version(stat):", "if known and known[:2] == _version(stat)[:2]:"),
+            "opens closed files": ("[p for p in paths if p in may_open]", "paths"),
+            "history and sessions add up": ("prompts_in(history, _history_prompts) | prompts_in", "prompts_in(history, _history_prompts) + prompts_in"),
+            "days move with the time zone": ("ts_ms / 1000, HISTORY_ZONE", "ts_ms / 1000"),
+            "size and time are taken after the read": ("                con.execute(\"INSERT OR REPLACE INTO prompt_files", "                stat = os.stat(path)\n                con.execute(\"INSERT OR REPLACE INTO prompt_files"),
+            "a file that has moved and come back empty counts": ("            if os.path.samestat(os.stat(path), stat):", "            if os.path.exists(path):"),
+            "size and time of another file": ("                    stat = os.fstat(f.fileno())", "                    pass"),
+            "a run that breaks off saves nothing": ("                    con.commit()  # a first run", "                    pass  # a first run"),
+            "an unreadable file stops the refresh": ("        except OSError:\n            continue\n        if days:", "        except ZeroDivisionError:\n            continue\n        if days:"),
+          }
+          import shutil
+          from concurrent.futures import ThreadPoolExecutor
+          def undo(item):
+              n, (name, (a, b)) = item
+              assert s.count(a) == 1, name
+              home = f"/tmp/undo{n}"; shutil.copytree(".", home, ignore=shutil.ignore_patterns(".git"))
+              open(home + "/build_usage.py", "w").write(s.replace(a, b))
+              out = subprocess.run("uv run --no-project --with pytest --with hypothesis python -m pytest -q tests/test_saved_prompts.py tests/test_access.py".split(), capture_output=True, text=True, cwd=home).stdout
+              failed = sorted(set(re.findall(r"^FAILED \S+::(\S+)", out, re.M)))
+              return f"UNDO {name} -> {len(failed)} fail: {', '.join(failed)[:260]}"
+          with ThreadPoolExecutor(4) as pool:
+              lines = list(pool.map(undo, enumerate(cases.items())))
+          print(*lines, sep="\n"); assert not [l for l in lines if "-> 0 fail" in l]
+          PY
+  same-as-before:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with: { fetch-depth: 0 }
+      - uses: astral-sh/setup-uv@v7
+      - run: |
+          mkdir old && git show origin/main:build_usage.py > old/old_build_usage.py
+          TZ=America/New_York uv run --no-project --with pytest --with hypothesis python -m pytest -q -s compare_old.py
