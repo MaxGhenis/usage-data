@@ -1,8 +1,11 @@
-"""Upgrade missing Codex files in a scan cache from a read-only v3 snapshot.
+"""Bring lost Codex sessions into a scan cache from a read-only v3 snapshot.
 
-Run after a scan with archive support. Only previously recorded, absent
-sessions are eligible. The next build compares their counters with all
-available parents, including parents discovered after the import.
+Run after a scan with archive support, so that the cache knows every session
+that can still be read. Two kinds are imported: sessions whose files are gone
+and whose saved result comes from an older scanner, and sessions that only the
+snapshot knows, because their files went before this cache ever saw them. The
+next build compares their counters with all available parents, including
+parents discovered after the import.
 """
 
 import argparse
@@ -52,7 +55,7 @@ def convert_v3(stem, result):
 
 
 def import_history(source, target):
-    """Replace legacy rows in one transaction. Return the number changed."""
+    """Replace legacy rows and add lost sessions in one transaction. Return how many."""
     source, target = Path(source).resolve(), Path(target).resolve()
     if source.samefile(target):
         raise ValueError("source and target must be different caches")
@@ -100,6 +103,16 @@ def import_rows(src, dst):
             UPDATE files SET result=?, algo=5, size=-1
             WHERE path=? AND client='codex' AND present=0 AND algo<5
         """, (json.dumps(converted, separators=(",", ":")), path))
+    known = {stem for stem, in dst.execute("SELECT stem FROM files WHERE client='codex'")}
+    lost = [row for row in src.execute(
+        "SELECT path, stem FROM files WHERE client='codex' AND algo=3") if row[1] not in known]
+    for path, stem in lost:
+        mtime, result = src.execute("SELECT mtime, result FROM files WHERE path=?", (path,)).fetchone()
+        result = json.loads(result)
+        if result.get("token_stream"):
+            dst.execute("INSERT INTO files (path, stem, client, size, mtime, present, result, algo) "
+                        "VALUES (?, ?, 'codex', -1, ?, 0, ?, 5)",
+                        (path, stem, mtime, json.dumps(convert_v3(stem, result), separators=(",", ":"))))
     return dst.total_changes - before
 
 

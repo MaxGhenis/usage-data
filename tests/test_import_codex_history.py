@@ -179,8 +179,10 @@ LOST, SAVED, stem = (0, 2, OLD_SCAN), (0, 3, STREAM), extract._session_stem
            st.sampled_from([0, 0, 0, 1]), st.sampled_from([1, 2, 3, 5]), st.just(OLD_SCAN))),
        saved=st.dictionaries(st.sampled_from(ROWS), st.tuples(
            st.integers(0, 1), st.sampled_from([2, 3]), st.sampled_from([STREAM, {}, OLD_SCAN]))))
-def test_only_lost_old_rows_with_a_saved_stream_change_and_only_once(old, saved):
-    expected = set()
+def test_only_lost_sessions_with_a_saved_stream_change_and_only_once(old, saved):
+    known = {stem(p) for p in old}
+    added = {p for p, row in saved.items() if row[1] == 3 and row[2] is STREAM and stem(p) not in known}
+    expected = set(added)
     for path in old:
         same = [p for p, row in saved.items() if stem(p) == stem(path) and row[1] == 3]
         match = path if path in same else same[0] if len(same) == 1 else None
@@ -193,9 +195,28 @@ def test_only_lost_old_rows_with_a_saved_stream_change_and_only_once(old, saved)
         september, before = source.read_bytes(), rows()
         assert import_history(source, target) == len(expected)
         after = rows()
-        assert {new[0] for new, row in zip(after, before) if new != row} == expected
+        assert {row[0] for row in set(after) - set(before)} == expected
+        assert {row[0] for row in after} - {row[0] for row in before} == added
+        assert all(row[3] == -1 and row[5] == 0 and row[7] == 5 for row in after if row[0] in expected)
         assert import_history(source, target) == 0
         assert rows() == after and source.read_bytes() == september
+
+
+def test_a_session_that_only_september_knows_counts_in_full(tmp_path):
+    """Its files went before this cache saw them, as in the lane homes of August 2026."""
+    sessions = family([[100, 50, 10]] * 3, [[200, 100, 20]] * 2, copied=3)
+    source = cache(tmp_path / "v3", {f"lane/{s}.jsonl": (1, 3, v3_scan(x)) for s, x in sessions.items()})
+    target, again = cache(tmp_path / "now", {}), tmp_path / "again"
+    again.mkdir()
+    assert import_history(source, target) == 2
+    assert usage_in(target)[0] == after_import(again, sessions)
+    # The parent's copy in the child isn't counted again, whichever of the two the cache knew.
+    for name in sessions:
+        folder = tmp_path / name
+        folder.mkdir()
+        target = cache(folder / "now", {f"b/{name}.jsonl": (0, 2, OLD_SCAN)})
+        assert import_history(source, target) == 2
+        assert usage_in(target)[0] == usage_in(tmp_path / "now")[0]
 
 
 @pytest.mark.parametrize("target", ["v3", "link", "hard link", "missing"])
