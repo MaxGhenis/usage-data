@@ -63,11 +63,17 @@ content, no file paths, no project names.
   every session file it could open, before it opens any. `closedFiles`, under
   `accounting.codex` and `accounting.claude`, counts the closed files that are
   on disk. Claude's prompt history counts as one of them if it's closed.
-  - **Tokens:** a result from an earlier scan is still used. Anything newer is
-    missing, so the totals can be too low.
-  - **Prompts:** they are counted anew on every run, so a closed session's
-    prompts drop out, earlier ones included. Claude's prompt history can still
-    hold them.
+  A result from an earlier scan still counts, for tokens and for prompts.
+  Anything newer is missing, so the totals can be too low. Claude's prompt
+  history can still hold a closed session's prompts.
+- **A day's prompts never fall.** Session files get deleted, compressed and
+  moved, so the scan cache keeps the highest count each day has had. If a file
+  goes while its day is still under way, that day can end up too low. A mistake
+  that counted too many would stay as well: it takes deleting that day from the
+  cache's `prompt_days` table to correct it. Files that haven't changed aren't
+  read again. In session files, a prompt's day is the date written in its
+  timestamp, without time-zone conversion. In the original Codex format, it's
+  the session's start date. Claude's prompt history uses New York dates.
 - **Claude requests deduplicated globally** by `(message.id, requestId)`,
   keeping the **most complete** record (largest token total): subagent
   transcripts stream several usage snapshots per request (the first is a
@@ -219,8 +225,8 @@ The scripts need a file `local_rules.py` next to them. Git ignores it, because
 it belongs to one machine. `access.py` describes it. If it's missing or fails,
 the scripts stop before they open any session file, and `usage.json` stays as it
 was. A refresh also stops if there is no file to count prompts from, or if all
-of Claude's or all of Codex's are closed. Prompts are counted anew each time, so
-the page would show zero, and the rules have most likely failed.
+of Claude's or all of Codex's are closed, because then the rules have most likely
+failed.
 
 ## Tests
 
@@ -237,6 +243,8 @@ uv run --no-project --with pytest --with hypothesis python -m pytest -q
 - `tests/test_codex_pricing.py`: every OpenAI rate, its dates, and long
   requests.
 - `tests/test_lane_share.py`: the lane report, and that it changes nothing.
+- `tests/test_saved_prompts.py`: a day's prompts stay whatever happens to the
+  files, also in random sequences, and only new and changed files are read.
 - `tests/test_access.py`: closed files are never opened, are counted, and keep
   an earlier result; without rules that work, nothing is opened or written.
 - `tests/test_accounting_properties.py`: every billed Claude request is
