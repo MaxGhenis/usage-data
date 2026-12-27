@@ -478,3 +478,10 @@ class TestCodexRoots:
             (lanes / folder).mkdir(parents=True)
         assert sorted(extract._lane_session_roots(lanes)) == sorted(lanes / w for w in wanted)
         assert extract._lane_session_roots(tmp_path / "absent") == []
+
+
+def test_a_save_waits_for_readers_of_the_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "scan-cache.sqlite")
+    con = extract._cache_conn()
+    assert con.execute("PRAGMA busy_timeout").fetchone()[0] >= 600_000
+    con.close()
