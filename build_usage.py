@@ -46,7 +46,9 @@ import sys
 import urllib.request
 from datetime import datetime, date, timedelta, timezone
 from pathlib import Path
-from collections import defaultdict
+from collections import Counter, defaultdict
+from itertools import chain
+from zoneinfo import ZoneInfo
 
 from access import openable
 from extract import (
@@ -55,6 +57,7 @@ from extract import (
     N_FIELDS,
     RATE_CHANGES,
     PRICING,
+    _cache_conn,
     connect_logpile_ro,
     cost_usd,
     _extract_daily,
@@ -105,9 +108,8 @@ def prompt_files():
 def read_sessions(workers=8):
     """(usage by day, prompts by date), asking access.py once about every file.
 
-    Prompts are counted anew on each run. So if there is no prompt source, or
-    a client has some and all are closed, publishing would set its prompts to
-    zero. That most likely means the rules have failed, and this stops instead.
+    If there is no prompt source, or a client has some and all are closed, the
+    rules have most likely failed, and this stops before anything is published.
     """
     files, prompts = session_files(), prompt_files()
     history, claude, codex = prompts
@@ -126,7 +128,8 @@ def read_sessions(workers=8):
 def parse_real_user_prompts():
     """Walk Claude Code + Codex sources for real user-typed prompts.
 
-    Returns {date: {"claude": int, "codex": int}}.
+    Returns {date: {"claude": int, "codex": int}}. No day falls below what an
+    earlier run counted (see _count_prompts).
 
     Claude: union (max per day) of ~/.claude/history.jsonl and the
     per-project session files. Codex: user_message events in session JSONL,
@@ -137,144 +140,206 @@ def parse_real_user_prompts():
 
 
 def _count_prompts(files, may_open):
-    """parse_real_user_prompts() for a caller that has asked access.py about these files."""
-    history, cc_files, cx_files = ([p for p in paths if p in may_open] for paths in files)
-    daily = defaultdict(lambda: {"claude": 0, "codex": 0})
+    """parse_real_user_prompts() for a caller that has asked access.py about these files.
 
-    cc_per_day_history: dict[str, int] = defaultdict(int)
-    cc_per_day_projects: dict[str, int] = defaultdict(int)
+    Session files get deleted, compressed, moved and closed. So the scan cache
+    keeps the highest count that each day has had, and that is what counts.
+    """
+    history, claude, codex = files
+    con = _cache_conn()
+    try:
+        saved = {path: ((size, mtime, algo), days) for path, size, mtime, algo, days in con.execute(
+            "SELECT path, size, mtime, algo, days FROM prompt_files")}
 
-    for fp in history:
+        def prompts_in(paths, count):
+            return _prompts_in(con, saved, [p for p in paths if p in may_open], count)
+
+        found = {
+            # The larger of the two: each can hold prompts that the other has lost.
+            "claude": prompts_in(history, _history_prompts) | prompts_in(claude, _claude_prompts),
+            "codex": prompts_in(codex, _codex_prompts),
+        }
+        con.executemany(
+            "INSERT INTO prompt_days VALUES (?, ?, ?) ON CONFLICT (client, day) "
+            "DO UPDATE SET prompts = excluded.prompts WHERE excluded.prompts > prompts",
+            [(client, day, n) for client, days in found.items() for day, n in days.items()])
+        con.commit()
+        daily = defaultdict(lambda: {"claude": 0, "codex": 0})
+        for client, day, n in con.execute("SELECT client, day, prompts FROM prompt_days"):
+            daily[day][client] = n
+        return daily
+    finally:
+        con.close()
+
+
+PROMPT_ALGO = 1  # raise it when a counting rule below changes, so that every file is read again
+SAVE_EVERY = 2000
+
+
+def _prompts_in(con, saved, files, count):
+    """{day: prompts} in these files, reading only the new and changed ones."""
+    found, read = {}, 0
+    for path in files:
         try:
-            with open(fp, encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    if not line.strip():
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    display = (obj.get("display") or "").strip()
-                    if not display or display in _CLAUDE_SKIP_DISPLAY:
-                        continue
-                    ts_ms = obj.get("timestamp", 0)
-                    try:
-                        d = datetime.fromtimestamp(ts_ms / 1000).date()
-                    except Exception:
-                        continue
-                    cc_per_day_history[d.isoformat()] += 1
-        except OSError:
-            pass
-
-    for fp in cc_files:
-        try:
-            with open(fp, encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    if not line.strip():
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if obj.get("type") != "user":
-                        continue
-                    if obj.get("isSidechain") or obj.get("userType") != "external":
-                        continue
-                    msg = obj.get("message", {})
-                    if msg.get("role") != "user":
-                        continue
-                    content = msg.get("content", "")
-                    if isinstance(content, list) and all(
-                        isinstance(c, dict) and c.get("type") == "tool_result"
-                        for c in content
-                    ):
-                        continue
-                    if isinstance(content, str) and not content.strip():
-                        continue
-                    ts = obj.get("timestamp", "")
-                    try:
-                        d = datetime.fromisoformat(ts.replace("Z", "+00:00")).date()
-                    except Exception:
-                        continue
-                    cc_per_day_projects[d.isoformat()] += 1
+            known, days = saved.get(path, (None, None))
+            stat = os.stat(path)
+            if known == _version(stat):
+                days = json.loads(days)
+            else:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    stat = os.fstat(f.fileno())  # of this very file, before it's read
+                    days = count(f)
+                con.execute("INSERT OR REPLACE INTO prompt_files VALUES (?, ?, ?, ?, ?)",
+                            (path, *_version(stat), json.dumps(days)))
+                read += 1
+                if read % SAVE_EVERY == 0:
+                    con.commit()  # a first run reads every file, so keep what it has done
         except OSError:
             continue
-
-    for day in set(cc_per_day_history) | set(cc_per_day_projects):
-        daily[day]["claude"] = max(
-            cc_per_day_history.get(day, 0), cc_per_day_projects.get(day, 0)
-        )
-
-    for fp in cx_files:
+        if days:
+            found[path] = stat, days
+    con.commit()
+    total = Counter()
+    for path, (stat, days) in found.items():
+        # A file that has moved in the meantime may have been counted in its new place too.
         try:
-            with open(fp, encoding="utf-8", errors="replace") as f:
-                lines = f.readlines()
-            if not lines:
+            if os.path.samestat(os.stat(path), stat):
+                total.update(days)
+        except OSError:
+            continue
+    return total
+
+
+def _version(stat):
+    return stat.st_size, stat.st_mtime, PROMPT_ALGO
+
+
+# Fixed, because a day keeps its highest count. If the days moved with the Mac's
+# time zone, some prompts would end up counting on two of them.
+HISTORY_ZONE = ZoneInfo("America/New_York")
+
+
+def _history_prompts(lines):
+    """{day: prompts} in Claude's prompt history."""
+    counts = Counter()
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        display = (obj.get("display") or "").strip()
+        if not display or display in _CLAUDE_SKIP_DISPLAY:
+            continue
+        ts_ms = obj.get("timestamp", 0)
+        try:
+            d = datetime.fromtimestamp(ts_ms / 1000, HISTORY_ZONE).date()
+        except Exception:
+            continue
+        counts[d.isoformat()] += 1
+    return counts
+
+
+def _claude_prompts(lines):
+    """{day: prompts} in one Claude session file."""
+    counts = Counter()
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if obj.get("type") != "user":
+            continue
+        if obj.get("isSidechain") or obj.get("userType") != "external":
+            continue
+        msg = obj.get("message", {})
+        if msg.get("role") != "user":
+            continue
+        content = msg.get("content", "")
+        if isinstance(content, list) and all(
+            isinstance(c, dict) and c.get("type") == "tool_result"
+            for c in content
+        ):
+            continue
+        if isinstance(content, str) and not content.strip():
+            continue
+        ts = obj.get("timestamp", "")
+        try:
+            d = datetime.fromisoformat(ts.replace("Z", "+00:00")).date()
+        except Exception:
+            continue
+        counts[d.isoformat()] += 1
+    return counts
+
+
+def _codex_prompts(lines):
+    """{day: prompts} in one Codex session file."""
+    counts = Counter()
+    header = next(lines, "")
+    try:
+        first = json.loads(header)
+    except json.JSONDecodeError:
+        return counts
+    is_new_format = first.get("type") == "session_meta"
+    if is_new_format:
+        source = first.get("payload", {}).get("source")
+        if isinstance(source, dict) or source == "exec":
+            return counts
+        for line in chain([header], lines):
+            if not line.strip():
                 continue
             try:
-                first = json.loads(lines[0])
+                obj = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            is_new_format = first.get("type") == "session_meta"
-            if is_new_format:
-                source = first.get("payload", {}).get("source")
-                if isinstance(source, dict) or source == "exec":
-                    continue
-                for line in lines:
-                    if not line.strip():
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if (
-                        obj.get("type") == "event_msg"
-                        and obj.get("payload", {}).get("type") == "user_message"
-                    ):
-                        ts = obj.get("timestamp", "")
-                        try:
-                            d = datetime.fromisoformat(ts.replace("Z", "+00:00")).date()
-                        except Exception:
-                            continue
-                        daily[d.isoformat()]["codex"] += 1
-            else:
+            if (
+                obj.get("type") == "event_msg"
+                and obj.get("payload", {}).get("type") == "user_message"
+            ):
+                ts = obj.get("timestamp", "")
                 try:
-                    session_d = datetime.fromisoformat(
-                        first.get("timestamp", "").replace("Z", "+00:00")
-                    ).date()
+                    d = datetime.fromisoformat(ts.replace("Z", "+00:00")).date()
                 except Exception:
                     continue
-                for line in lines:
-                    if not line.strip():
+                counts[d.isoformat()] += 1
+    else:
+        try:
+            session_d = datetime.fromisoformat(
+                first.get("timestamp", "").replace("Z", "+00:00")
+            ).date()
+        except Exception:
+            return counts
+        for line in chain([header], lines):
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if obj.get("type") != "message" or obj.get("role") != "user":
+                continue
+            content = obj.get("content", [])
+            is_wrapper = False
+            has_text = False
+            if isinstance(content, list):
+                for c in content:
+                    if not isinstance(c, dict):
                         continue
-                    try:
-                        obj = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if obj.get("type") != "message" or obj.get("role") != "user":
-                        continue
-                    content = obj.get("content", [])
-                    is_wrapper = False
-                    has_text = False
-                    if isinstance(content, list):
-                        for c in content:
-                            if not isinstance(c, dict):
-                                continue
-                            txt = c.get("text", "")
-                            if txt.startswith("<environment_context>") or txt.startswith(
-                                "<user_instructions>"
-                            ):
-                                is_wrapper = True
-                                break
-                            if txt.strip():
-                                has_text = True
-                    if is_wrapper or not has_text:
-                        continue
-                    daily[session_d.isoformat()]["codex"] += 1
-        except OSError:
-            continue
-
-    return daily
+                    txt = c.get("text", "")
+                    if txt.startswith("<environment_context>") or txt.startswith(
+                        "<user_instructions>"
+                    ):
+                        is_wrapper = True
+                        break
+                    if txt.strip():
+                        has_text = True
+            if is_wrapper or not has_text:
+                continue
+            counts[session_d.isoformat()] += 1
+    return counts
 
 
 # ─────────────────────────────────────────────────────────
