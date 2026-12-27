@@ -75,10 +75,12 @@ from __future__ import annotations
 import glob
 import json
 import os
+import queue
 import re
 import sqlite3
 from collections import defaultdict
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import date, datetime, timezone
 from functools import cmp_to_key, lru_cache
 from pathlib import Path
@@ -1100,6 +1102,37 @@ def _list_files(roots):
     return out
 
 
+def _scan_files(scan_fn, paths, workers, size=16):
+    """Yield (path, scan_fn(path)) in order, scanning in up to ``workers`` processes.
+
+    Every pool here has one process. On Python 3.9 a pool with more can wait
+    forever: it starts them one at a time while a thread of its own reads the
+    list of them, and that thread dies if the list grows meanwhile. Nothing
+    collects the results after that. A process that dies still raises.
+    """
+    if not paths:
+        return
+    chunks = [paths[i:i + size] for i in range(0, len(paths), size)]
+    idle = queue.SimpleQueue()
+
+    def scan(chunk):
+        pool = idle.get()
+        try:
+            return list(pool.map(scan_fn, chunk, chunksize=size))
+        finally:
+            idle.put(pool)
+
+    with ExitStack() as pools:
+        count = min(workers, len(chunks))
+        for _ in range(count):
+            pool = pools.enter_context(ProcessPoolExecutor(max_workers=1))
+            pool.map(abs, [0], chunksize=1)     # starts its process now, before the threads below exist
+            idle.put(pool)
+        with ThreadPoolExecutor(max_workers=count) as threads:
+            for chunk, results in zip(chunks, threads.map(scan, chunks)):
+                yield from zip(chunk, results)
+
+
 def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open, closed=None):
     """Return {path: result} for all files, using and refreshing the cache.
 
@@ -1144,22 +1177,20 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open
             on_disk.discard(p)
 
     if todo:
-        with ProcessPoolExecutor(max_workers=workers) as ex:
-            for (p, size, mtime), res in zip(
-                todo, ex.map(scan_fn, [t[0] for t in todo], chunksize=16)
-            ):
-                if res is None:
-                    res = {}
-                results[p] = res
-                con.execute(
-                    "INSERT OR REPLACE INTO files "
-                    "(path, stem, client, size, mtime, present, result, algo) "
-                    "VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
-                    # Reconciliation derives a Codex file's requests anew each time.
-                    (p, Path(p).stem, client, size, mtime,
-                     json.dumps({k: v for k, v in res.items() if k != "events"}), algo),
-                )
-                res["_cache"] = {"algo": algo, "present": True}
+        scanned = _scan_files(scan_fn, [t[0] for t in todo], workers)
+        for (p, size, mtime), (_path, res) in zip(todo, scanned):
+            if res is None:
+                res = {}
+            results[p] = res
+            con.execute(
+                "INSERT OR REPLACE INTO files "
+                "(path, stem, client, size, mtime, present, result, algo) "
+                "VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
+                # Reconciliation derives a Codex file's requests anew each time.
+                (p, Path(p).stem, client, size, mtime,
+                 json.dumps({k: v for k, v in res.items() if k != "events"}), algo),
+            )
+            res["_cache"] = {"algo": algo, "present": True}
         con.commit()
 
     # Rotated/archived files: keep cached results, marked absent.
