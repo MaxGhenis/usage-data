@@ -78,6 +78,7 @@ import multiprocessing
 import os
 import re
 import sqlite3
+import time
 import traceback
 from collections import defaultdict
 from contextlib import closing
@@ -1414,41 +1415,44 @@ def reconcile_codex_results(results):
 # ─────────────────────────────────────────────────────────
 # Origin classification (human vs automated), via the Logpile ledger.
 # ─────────────────────────────────────────────────────────
-def connect_logpile_ro():
-    """Open logpile.db for reading.
+def read_logpile(query, params=()):
+    """The rows of a query on logpile.db, or None after saying why. It never writes.
 
-    SQLite cannot open a WAL database with ``mode=ro`` unless the -shm
-    sidecar already exists (read-only connections may not build the WAL
-    index), i.e. only while some writer holds the db open. Fall back to a
-    plain same-user connection used strictly for SELECTs.
+    SQLite opens a WAL database read-only only while its -wal and -shm files
+    exist, and a sync that ends normally removes them. The database file then
+    holds everything, so it is read as it stands (``immutable``). If a sync
+    starts meanwhile, that answer doesn't count and the query runs again.
     """
-    try:
-        return sqlite3.connect(f"file:{LOGPILE_DB}?mode=ro", uri=True, timeout=30)
-    except sqlite3.OperationalError:
-        return sqlite3.connect(str(LOGPILE_DB), timeout=30)
+    if not LOGPILE_DB.exists():
+        return None
+    wal = Path(f"{LOGPILE_DB}-wal")
+    for attempt in range(3):
+        time.sleep(2 * attempt)
+        try:
+            before = LOGPILE_DB.stat()
+            alone = not wal.exists()
+            address = f"{LOGPILE_DB.as_uri()}?mode=ro{'&immutable=1' if alone else ''}"
+            with closing(sqlite3.connect(address, uri=True, timeout=30)) as con:
+                rows = con.execute(query, params).fetchall()
+            after = LOGPILE_DB.stat()
+            if not alone or (not wal.exists() and (before.st_size, before.st_mtime_ns)
+                             == (after.st_size, after.st_mtime_ns)):
+                return rows
+            reason = "it changed during the query"
+        except (sqlite3.Error, OSError) as error:
+            reason = f"{type(error).__name__}: {error}"
+    print(f"  (logpile.db can't be read: {reason})")
+    return None
 
 
 def load_origin_map(cache_con=None):
     """{session_stem: 'human'|'automated'} from logpile.db.
 
-    The ledger may be locked by a concurrent `logpile sync`; retry briefly,
-    then fall back to the last successful copy persisted in the scan cache
-    (which also preserves origins for sessions the ledger later drops).
+    If the ledger can't be read, fall back to the last successful copy in the
+    scan cache (which also preserves origins for sessions the ledger later
+    drops).
     """
-    import time
-
-    rows = None
-    if LOGPILE_DB.exists():
-        for attempt in range(3):
-            try:
-                con = connect_logpile_ro()
-                rows = con.execute(
-                    "SELECT session_id, session_origin FROM sessions"
-                ).fetchall()
-                con.close()
-                break
-            except sqlite3.Error:
-                time.sleep(2 * (attempt + 1))
+    rows = read_logpile("SELECT session_id, session_origin FROM sessions")
 
     if cache_con is not None:
         cache_con.execute(
