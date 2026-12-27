@@ -103,7 +103,7 @@ def prompt_files():
     return [str(history)] if history.exists() else [], claude, codex
 
 
-def read_sessions(workers=8):
+def read_sessions(workers=4):
     """(usage by day, prompts by date), asking access.py once about every file.
 
     If there is no prompt source, or a client has some and all are closed, the
