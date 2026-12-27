@@ -8,6 +8,13 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import access
+import extract
+
+
+@pytest.fixture(autouse=True)
+def cache(tmp_path_factory, monkeypatch):
+    """No test reads or writes the scan cache beside the code."""
+    monkeypatch.setattr(extract, "CACHE_DB", tmp_path_factory.mktemp("cache") / "scan-cache.sqlite")
 
 
 @pytest.fixture(autouse=True)

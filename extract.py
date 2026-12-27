@@ -618,10 +618,13 @@ def _zstd_binary():
 
 @contextmanager
 def _session_text(path):
-    """Stream an approved file. A decoder can emit valid lines before failing."""
+    """An approved file's lines, and its stat from before they are read.
+
+    A decoder can emit valid lines before failing.
+    """
     if not os.fspath(path).endswith(".jsonl.zst"):
         with open(path, encoding="utf-8", errors="replace") as source:
-            yield source
+            yield source, os.fstat(source.fileno())
         return
 
     with open(path, "rb") as source:
@@ -632,7 +635,7 @@ def _session_text(path):
         except OSError as exc:
             raise RuntimeError("cannot start zstd to read compressed Codex sessions") from exc
         with decoder:
-            yield decoder.stdout
+            yield decoder.stdout, os.fstat(source.fileno())
             # Closing the pipe early makes a sound decoder fail too.
             left_early = bool(decoder.stdout.read(1))
         if decoder.returncode and not left_early:
@@ -659,8 +662,8 @@ def scan_codex_file(path: str):
     events = []
     before = line = ""
     try:
-        with _session_text(path) as f:
-            for i, text in enumerate(f):
+        with _session_text(path) as (lines, _stat):
+            for i, text in enumerate(lines):
                 before, line = line, text
                 if not any(marker in line for marker in (
                     '"token_count"', '"turn_context"', '"task_started"', '"session_meta"',
@@ -1121,6 +1124,24 @@ def _cache_conn():
                result TEXT NOT NULL,
                algo INTEGER NOT NULL DEFAULT 1
            )"""
+    )
+    # Prompts, counted in build_usage.py: in each file as last read, and the most each day has had.
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS prompt_files (
+               path TEXT PRIMARY KEY,
+               size INTEGER NOT NULL,
+               mtime REAL NOT NULL,
+               algo INTEGER NOT NULL,
+               days TEXT NOT NULL
+           ) WITHOUT ROWID"""
+    )
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS prompt_days (
+               client TEXT NOT NULL,
+               day TEXT NOT NULL,
+               prompts INTEGER NOT NULL,
+               PRIMARY KEY (client, day)
+           ) WITHOUT ROWID"""
     )
     if "algo" not in {r[1] for r in con.execute("PRAGMA table_info(files)")}:
         con.execute("ALTER TABLE files ADD COLUMN algo INTEGER NOT NULL DEFAULT 1")

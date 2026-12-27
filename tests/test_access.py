@@ -107,12 +107,18 @@ def test_an_earlier_result_stays_when_a_file_is_closed_later(home, opened, rules
     assert opened and not [path for path in opened if "closed" in path]
 
 
-def test_prompts_leave_closed_files_out(home, rules):
+def test_prompts_in_closed_files_count_only_if_they_were_counted_before(home, opened, rules):
+    rules.write_text(CLOSE)
+    assert build_usage.read_sessions(workers=1)[1]["2026-10-01"]["claude"] == 1
+    assert not [path for path in opened if "closed" in path]
+    rules.write_text("def closed(paths):\n    return set()\n")
     assert build_usage.read_sessions(workers=1)[1]["2026-10-01"]["claude"] == 2
     rules.write_text(CLOSE)
+    opened.clear()
     daily, prompts = build_usage.read_sessions(workers=1)
-    assert prompts["2026-10-01"]["claude"] == 1
-    # Nothing on disk changed, and the count still shows what is missing.
+    assert prompts["2026-10-01"]["claude"] == 2
+    assert not [path for path in opened if "closed" in path]
+    # Nothing on disk changed, and the count still shows what may be missing.
     assert [daily.accounting[client]["closedFiles"] for client in ("codex", "claude")] == [1, 1]
 
 
