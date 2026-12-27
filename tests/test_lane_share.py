@@ -53,7 +53,7 @@ def test_report_changes_nothing(home, tmp_path, monkeypatch, capsys):
     con.close()
     monkeypatch.setattr(build_usage, "main", lambda: pytest.fail("built usage.json"))
     monkeypatch.setattr("socket.socket", lambda *a, **k: pytest.fail("used the network"))
-    monkeypatch.setattr(extract, "ProcessPoolExecutor", _InProcess)
+    monkeypatch.setattr(extract, "_scan_files", _in_process)
     before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
     lane_share.main()
     assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == before
@@ -62,17 +62,7 @@ def test_report_changes_nothing(home, tmp_path, monkeypatch, capsys):
     assert total[:4] == ["total", str(all_tokens), str(elsewhere), str(all_tokens - elsewhere)]
 
 
-class _InProcess:
-    """Stands in for the process pool, whose workers would need sockets of their own."""
-
-    def __init__(self, max_workers):
-        pass
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_exc):
-        pass
-
-    def map(self, function, items, chunksize):
-        return map(function, items)
+def _in_process(scan_fn, paths, workers):
+    """Stands in for the scan processes, which don't know the made-up home."""
+    for path in paths:
+        yield path, scan_fn(path)

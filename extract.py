@@ -74,17 +74,19 @@ from __future__ import annotations
 
 import glob
 import json
+import multiprocessing
 import os
 import re
 import shutil
 import sqlite3
 import subprocess
+import traceback
 import warnings
 from collections import defaultdict
-from concurrent.futures import ProcessPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import date, datetime, timezone
 from functools import cmp_to_key, lru_cache
+from multiprocessing.connection import wait
 from pathlib import Path
 
 from access import openable
@@ -1161,6 +1163,74 @@ def _list_files(roots, *, compressed=True):
     return out
 
 
+def _scan_worker(scan_fn, tasks, answers):
+    """One scan process: takes lists of paths until the other end closes."""
+    while True:
+        try:
+            paths = tasks.recv()
+        except EOFError:
+            return
+        try:
+            answer = [scan_fn(path) for path in paths], None
+        except Exception as error:
+            answer = None, (error, traceback.format_exc())
+        answers.send(answer)
+        del answer      # it can be large, and the next one takes a while
+
+
+def _scan_files(scan_fn, paths, workers, size=16):
+    """Yield (path, scan_fn(path)) in order, scanning in up to ``workers`` processes.
+
+    Close this generator to stop them. Each process has two pipes of its own,
+    and only the calling thread serves them, so a process that dies at its work
+    closes its pipe and raises here. The pools of concurrent.futures can wait
+    forever instead: on Python 3.9 even while they start.
+    """
+    if workers < 1:
+        raise ValueError("workers must be at least 1")
+    chunks = [paths[i:i + size] for i in range(0, len(paths), size)]
+    waiting = iter(enumerate(chunks))
+    context = multiprocessing.get_context("spawn")
+    processes, busy, done = [], {}, {}
+
+    def hand_out(tasks, answers):
+        number, chunk = next(waiting, (None, None))
+        if chunk:
+            tasks.send(chunk)
+            busy[answers] = number, tasks
+
+    try:
+        for _ in range(min(workers, len(chunks))):
+            (tasks_out, tasks), (answers, answers_in) = context.Pipe(False), context.Pipe(False)
+            process = context.Process(target=_scan_worker, args=(scan_fn, tasks_out, answers_in), daemon=True)
+            process.start()
+            processes.append(process)
+            # The process now holds the only other ends, so its death closes them.
+            tasks_out.close()
+            answers_in.close()
+            hand_out(tasks, answers)
+        for number, chunk in enumerate(chunks):
+            while number not in done:
+                for answers in wait(list(busy)):
+                    answered, tasks = busy.pop(answers)
+                    try:
+                        results, failure = answers.recv()
+                        if not failure:
+                            hand_out(tasks, answers)
+                    except (EOFError, OSError) as lost:
+                        raise RuntimeError("a scan process died") from lost
+                    if failure:
+                        error, where = failure
+                        raise error from RuntimeError(f"in a scan process:\n{where}")
+                    done[answered] = results
+            yield from zip(chunk, done.pop(number))
+    finally:
+        for process in processes:
+            process.kill()      # they only read
+        for process in processes:
+            process.join()
+
+
 def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open, closed=None):
     """Return {path: result} for all files, using and refreshing the cache.
 
@@ -1206,10 +1276,8 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open
             on_disk.discard(p)
 
     if todo:
-        with ProcessPoolExecutor(max_workers=workers) as ex:
-            for (p, size, mtime), res in zip(
-                todo, ex.map(scan_fn, [t[0] for t in todo], chunksize=16)
-            ):
+        with closing(_scan_files(scan_fn, [t[0] for t in todo], workers)) as scanned:
+            for (p, size, mtime), (_path, res) in zip(todo, scanned):
                 if res is None:
                     # Unreadable or incomplete: keep the last scan and retry on the next run.
                     on_disk.discard(p)

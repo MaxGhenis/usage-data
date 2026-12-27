@@ -5,7 +5,6 @@ import os
 import shutil
 import subprocess
 import warnings
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -147,7 +146,7 @@ def test_a_cut_off_plain_copy_does_not_hide_the_archives_prompts(tmp_path, kept)
 
 def test_a_file_that_goes_during_a_scan_keeps_its_last_result(tmp_path, monkeypatch):
     monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "cache.sqlite")
-    monkeypatch.setattr(extract, "ProcessPoolExecutor", ThreadPoolExecutor)
+    monkeypatch.setattr(extract, "_scan_files", _in_process)
     path = tmp_path / "one.jsonl"
     lines = [metadata("one"), context(), token([100, 40, 20], [100, 40, 20])]
     scan(path, lines)
@@ -171,7 +170,7 @@ def test_a_file_that_goes_during_a_scan_keeps_its_last_result(tmp_path, monkeypa
 
 def test_an_archive_without_a_session_is_read_once(tmp_path, monkeypatch):
     monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "cache.sqlite")
-    monkeypatch.setattr(extract, "ProcessPoolExecutor", ThreadPoolExecutor)
+    monkeypatch.setattr(extract, "_scan_files", _in_process)
     path, reads = tmp_path / "one.jsonl", []
     path.write_text("")
     compressed = str(archive(path))
@@ -186,7 +185,7 @@ def test_an_archive_without_a_session_is_read_once(tmp_path, monkeypatch):
 
 def test_a_scan_that_is_cut_off_keeps_what_it_has_read(tmp_path, monkeypatch):
     monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "cache.sqlite")
-    monkeypatch.setattr(extract, "ProcessPoolExecutor", ThreadPoolExecutor)
+    monkeypatch.setattr(extract, "_scan_files", _in_process)
     files = [tmp_path / f"{i:03d}.jsonl" for i in range(250)]
     for path in files:
         path.touch()
@@ -203,3 +202,9 @@ def test_a_scan_that_is_cut_off_keeps_what_it_has_read(tmp_path, monkeypatch):
     con = extract._cache_conn()
     assert con.execute("SELECT count(*) FROM files").fetchone() == (200,)
     con.close()
+
+
+def _in_process(scan_fn, paths, workers):
+    """Stands in for the scan processes, which don't know this test's changes."""
+    for path in paths:
+        yield path, scan_fn(path)

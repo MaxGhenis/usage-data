@@ -4,7 +4,6 @@ import json
 import os
 import sqlite3
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
@@ -56,7 +55,7 @@ def cache(path, rows):
 
 def usage_in(path, files=()):
     daily = extract.DailyUsage()
-    with patch.object(extract, "ProcessPoolExecutor", ThreadPoolExecutor), \
+    with patch.object(extract, "_scan_files", _in_process), \
             closing(sqlite3.connect(path)) as con:
         return daily, extract.aggregate_codex(cached(con, [str(f) for f in files]), daily, {})
 
@@ -228,3 +227,9 @@ def test_same_or_missing_target_is_refused_and_creates_nothing(tmp_path, target)
     with pytest.raises(FileNotFoundError if target == "missing" else ValueError):
         import_history(source, tmp_path / target)
     assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
+def _in_process(scan_fn, paths, workers):
+    """Stands in for the scan processes, which don't know this test's changes."""
+    for path in paths:
+        yield path, scan_fn(path)
