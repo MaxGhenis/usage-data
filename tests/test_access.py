@@ -39,7 +39,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "scan-cache.sqlite")
     monkeypatch.setattr(extract, "LOGPILE_DB", tmp_path / "none.db")
     monkeypatch.setattr(extract, "SEED_PATH", tmp_path / "none.json")
-    monkeypatch.setattr(extract, "ProcessPoolExecutor", _InProcess)
+    monkeypatch.setattr(extract, "_scan_files", _in_process)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     return tmp_path
 
@@ -241,17 +241,7 @@ def test_rules_cannot_add_a_file(rules):
     assert access.openable(["/first"]) == ["/first"]
 
 
-class _InProcess:
-    """Stands in for the process pool, whose workers the spy can't see."""
-
-    def __init__(self, max_workers):
-        pass
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_exc):
-        pass
-
-    def map(self, function, items, chunksize):
-        return map(function, items)
+def _in_process(scan_fn, paths, workers):
+    """Stands in for the scan processes, whose files the spy can't see."""
+    for path in paths:
+        yield path, scan_fn(path)
