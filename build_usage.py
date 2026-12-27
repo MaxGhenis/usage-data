@@ -41,7 +41,6 @@ from __future__ import annotations
 import json
 import glob
 import os
-import sqlite3
 import sys
 import urllib.request
 from datetime import datetime, date, timedelta, timezone
@@ -53,14 +52,13 @@ from zoneinfo import ZoneInfo
 from access import openable
 from extract import (
     HUMAN_ORIGINS,
-    LOGPILE_DB,
     N_FIELDS,
     RATE_CHANGES,
     PRICING,
     _cache_conn,
-    connect_logpile_ro,
     cost_usd,
     _extract_daily,
+    read_logpile,
     resolve_price,
     session_files,
 )
@@ -346,36 +344,27 @@ def _codex_prompts(lines):
 # Message counts, from the Logpile ledger (session-start-day attribution;
 # counts only, not used for cost).
 # ─────────────────────────────────────────────────────────
-def read_msgs_by_day():
-    if not LOGPILE_DB.exists():
-        return {}
-    rows = None
-    for attempt in range(3):
-        try:
-            con = connect_logpile_ro()
-            rows = con.execute(
-                """
-                SELECT substr(first_timestamp, 1, 10) AS day,
-                       source,
-                       session_origin AS origin,
-                       SUM(user_message_count + assistant_message_count) AS msgs
-                FROM sessions
-                WHERE username = ? AND first_timestamp IS NOT NULL AND first_timestamp != ''
-                GROUP BY day, source, origin
-                """,
-                (USERNAME,),
-            ).fetchall()
-            con.close()
-            break
-        except sqlite3.Error:
-            import time
+PAGE = Path(__file__).resolve().parent / "usage.json"
 
-            time.sleep(2 * (attempt + 1))
+
+def read_msgs_by_day():
+    rows = read_logpile(
+        """
+        SELECT substr(first_timestamp, 1, 10) AS day,
+               source,
+               session_origin AS origin,
+               SUM(user_message_count + assistant_message_count) AS msgs
+        FROM sessions
+        WHERE username = ? AND first_timestamp IS NOT NULL AND first_timestamp != ''
+        GROUP BY day, source, origin
+        """,
+        (USERNAME,),
+    )
     if rows is None:
-        # Ledger locked by a concurrent sync; message counts are cosmetic,
-        # so skip them this cycle rather than failing the build.
-        print("  (logpile.db locked; skipping message counts this run)")
-        return {}
+        print("  (keeping the message counts of the last page)")
+        return {day["date"]: {group: {client: figures["msgs"] for client, figures in day[group].items()}
+                              for group in ("human", "automated")}
+                for day in json.loads(PAGE.read_text())["daily"]}
     out = defaultdict(lambda: {"human": defaultdict(int), "automated": defaultdict(int)})
     for day, source, origin, msgs in rows:
         client = "claude" if source == "claudecode" else "codex" if source == "codex" else "other"
@@ -671,12 +660,11 @@ def main():
     leaderboards = fetch_leaderboards()
     output = build(daily_usage, msgs_by_day, prompts_by_date, leaderboards)
 
-    out_path = Path(__file__).resolve().parent / "usage.json"
-    with open(out_path, "w") as f:
+    with open(PAGE, "w") as f:
         json.dump(output, f, indent=2, default=str)
 
     s = output["summary"]
-    print(f"\nWrote {out_path}")
+    print(f"\nWrote {PAGE}")
     for r in output["pricing"]["unpriced"]:
         print(
             f"WARNING: {r['client']} model {r['model']} has no PRICING tier; "
