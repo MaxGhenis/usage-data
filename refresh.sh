@@ -14,7 +14,12 @@ git pull --quiet --rebase origin main || true
 # Sync Logpile so its SQLite ledger includes today's sessions before we
 # aggregate. Non-fatal: if it hiccups we publish from slightly stale (but
 # never wrong) data rather than failing the run.
-"$HOME/logpile/.venv/bin/logpile" sync > /tmp/usage-tracker-refresh.log 2>&1 || true
+# Only while the file SYNC-ON exists here: until Logpile's next version is
+# installed, a sync works for half an hour and then finds too little space.
+: > /tmp/usage-tracker-refresh.log
+if [ -e SYNC-ON ]; then
+  "$HOME/logpile/.venv/bin/logpile" sync >> /tmp/usage-tracker-refresh.log 2>&1 || true
+fi
 
 # Generate fresh usage.json from logpile.db
 python3 build_usage.py >> /tmp/usage-tracker-refresh.log 2>&1
