@@ -1200,6 +1200,7 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open
         try:
             st = os.stat(p)
         except OSError:
+            on_disk.discard(p)      # gone since the listing
             continue
         if closed is not None and p not in may_open:
             closed.add(p)

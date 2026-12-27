@@ -204,15 +204,18 @@ def test_unresolved_and_legacy_rows_still_publish(tmp_path):
         "closedFiles": 0}
 
 
-def test_cache_only_old_algorithm_is_preserved(tmp_path, monkeypatch):
+@pytest.mark.parametrize("listed", [False, True])
+def test_cache_only_old_algorithm_is_preserved(tmp_path, monkeypatch, listed):
     monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "cache.sqlite")
     con = extract._cache_conn()
     result = {"daily": {"2026-07-01": {MODEL: [10, 0, 0, 20, 3]}}}
+    gone = str(tmp_path / "gone.jsonl")
     con.execute("INSERT INTO files VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (str(tmp_path / "gone.jsonl"), "gone", "codex", 10, 1, 0, json.dumps(result), 1))
+                (gone, "gone", "codex", 10, 1, 0, json.dumps(result), 1))
     con.commit()
+    files = [gone] if listed else []    # listed: it went between the listing and stat()
     results = extract._scan_with_cache(
-        con, "codex", [], extract.scan_codex_file, algo=extract.CODEX_SCAN_ALGO, may_open=set())
+        con, "codex", files, extract.scan_codex_file, algo=extract.CODEX_SCAN_ALGO, may_open=set(files))
     daily = extract.DailyUsage()
     extract.aggregate_codex(results, daily, {})
     assert total_daily(daily) == [10, 0, 0, 20, 3]

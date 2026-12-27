@@ -148,3 +148,37 @@ def test_a_failed_read_keeps_the_last_figures(database, tmp_path, monkeypatch, c
     said = capsys.readouterr().out
     assert "keeping the message counts of the last page" in said
     assert {"gone": "FileNotFoundError", "broken": "DatabaseError", "closed": "PermissionError"}[damage] in said
+
+
+def test_failed_reads_keep_the_figures_of_a_transcript_that_goes_during_the_scan(database, tmp_path, monkeypatch):
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    for name, day in (("one", DAY), ("later", "2026-12-21")):
+        (projects / f"{name}.jsonl").write_text(json.dumps(
+            {"type": "assistant", "timestamp": f"{day}T10:00:00Z", "requestId": name,
+             "message": {"id": name, "model": "claude-opus-5-6",
+                         "usage": {"input_tokens": 100, "output_tokens": 10}}}) + "\n")
+    monkeypatch.setattr(extract, "CODEX_ROOTS", [])
+    monkeypatch.setattr(extract, "CLAUDE_ROOT", projects)
+    monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "scan-cache.sqlite")
+    monkeypatch.setattr(extract, "SEED_PATH", tmp_path / "none.json")
+    monkeypatch.setattr(build_usage, "PAGE", tmp_path / "usage.json")
+    listing = extract.session_files
+
+    def then_one_goes():
+        files = listing()
+        (projects / "one.jsonl").unlink(missing_ok=True)
+        return files
+
+    def figures():
+        page = build_usage.build(extract.extract_daily(workers=1), build_usage.read_msgs_by_day(), {}, {})
+        build_usage.PAGE.write_text(json.dumps(page))
+        return page["daily"], page["summary"]
+
+    before = figures()
+    claude = before[0][0]["human"]["claude"]
+    assert (before[0][0]["date"], claude["tokens"], claude["msgs"]) == (DAY, 110, 7)
+    database.write_bytes(b"no database" * 1000)
+    monkeypatch.setattr(extract, "session_files", then_one_goes)
+    assert figures() == before      # it goes between the listing and stat()
+    assert figures() == before      # each page takes its message counts from the one before
