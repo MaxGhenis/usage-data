@@ -346,7 +346,13 @@ def _codex_prompts(lines):
 # Message counts, from the Logpile ledger (session-start-day attribution;
 # counts only, not used for cost).
 # ─────────────────────────────────────────────────────────
+RECORDS_ON = Path(__file__).resolve().parent / "RECORDS-ON"  # a local file: publish the counts only while it exists
+
+
 def read_msgs_by_day():
+    if not RECORDS_ON.exists():
+        print("  (message counts are switched off: no file RECORDS-ON)")
+        return {}
     if not LOGPILE_DB.exists():
         return {}
     rows = None
