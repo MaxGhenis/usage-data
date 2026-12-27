@@ -1,36 +1,102 @@
 """The processes that scan the session files."""
 
+import multiprocessing
 import os
-from concurrent.futures.process import BrokenProcessPool
+import signal
+import sqlite3
+import time
+from contextlib import closing
+from multiprocessing.connection import Connection
 
 import pytest
 
 import extract
 
 PATHS = [f"/sessions/{n}.jsonl" for n in range(100)]
-NAMES = [(path, os.path.basename(path)) for path in PATHS]
 
 
-@pytest.mark.parametrize("workers", [1, 3])
-def test_every_file_once_and_in_order(workers):
-    assert list(extract._scan_files(os.path.basename, PATHS, workers, size=7)) == NAMES
+@pytest.fixture(autouse=True)
+def deadline():
+    """A test that waits forever fails, and none leaves a process behind."""
+    def late(*_):
+        raise TimeoutError("still waiting after two minutes")
+
+    before = signal.signal(signal.SIGALRM, late)
+    signal.alarm(120)
+    yield
+    signal.alarm(0)
+    signal.signal(signal.SIGALRM, before)
+    assert multiprocessing.active_children() == []
 
 
-def test_a_dead_process_raises_instead_of_waiting():
-    with pytest.raises(BrokenProcessPool):
-        list(extract._scan_files(os._exit, [1], workers=2))
+def scan(scan_fn, paths=PATHS, workers=2, size=7):
+    with closing(extract._scan_files(scan_fn, paths, workers, size)) as scanned:
+        return list(scanned)
 
 
-@pytest.mark.parametrize("files, pools", [(0, 0), (1, 1), (100, 4)])
-def test_no_pool_has_a_second_process(monkeypatch, files, pools):
-    """On Python 3.9 a pool that starts another process while it runs can wait forever."""
-    sizes = []
+def slow_start(path):
+    if path == PATHS[0]:
+        time.sleep(1)
+    return os.path.basename(path)
 
-    class Pool(extract.ProcessPoolExecutor):
-        def __init__(self, max_workers):
-            sizes.append(max_workers)
-            super().__init__(max_workers=max_workers)
 
-    monkeypatch.setattr(extract, "ProcessPoolExecutor", Pool)
-    assert list(extract._scan_files(os.path.basename, PATHS[:files], workers=4)) == NAMES[:files]
-    assert sizes == [1] * pools
+@pytest.mark.parametrize("workers", [1, 4])
+@pytest.mark.parametrize("files", [0, 1, 7, 100])
+def test_every_file_once_and_in_order(files, workers):
+    assert scan(slow_start, PATHS[:files], workers) == [(p, os.path.basename(p)) for p in PATHS[:files]]
+
+
+def dies(path):
+    if path == PATHS[50]:
+        os._exit(1)
+    return path
+
+
+def dies_answering(path):
+    """Ends the process after half of the answer's first part."""
+    def half(connection, data, *_):
+        os.write(connection.fileno(), bytes(data)[:len(data) // 2])
+        os._exit(1)
+
+    if path == PATHS[50]:
+        Connection._send = half
+    return path
+
+
+@pytest.mark.parametrize("scan_fn", [dies, dies_answering])
+def test_a_dead_process_raises(scan_fn):
+    with pytest.raises(RuntimeError, match="a scan process died"):
+        scan(scan_fn)
+
+
+def test_an_idle_process_that_died_raises():
+    with closing(extract._scan_files(slow_start, PATHS, workers=1, size=7)) as scanned:
+        next(scanned)
+        for process in multiprocessing.active_children():
+            process.kill()
+            process.join()
+        with pytest.raises((RuntimeError, BrokenPipeError)):
+            list(scanned)
+
+
+def fails(path):
+    raise ValueError(path)
+
+
+def test_an_error_in_the_scan_is_raised():
+    with pytest.raises(ValueError, match=PATHS[0]) as raised:
+        scan(fails, PATHS[:1])
+    assert "in fails" in str(raised.value.__cause__)
+
+
+def test_a_database_error_leaves_no_process(tmp_path, monkeypatch):
+    monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "cache.sqlite")
+    paths = [str(tmp_path / f"{n}.jsonl") for n in range(40)]
+    for path in paths:
+        open(path, "w").close()
+    con = extract._cache_conn()
+    con.execute("CREATE TRIGGER full BEFORE INSERT ON files BEGIN SELECT RAISE(ABORT, 'full'); END")
+    with pytest.raises(sqlite3.Error, match="full") as error:
+        extract._scan_with_cache(con, "codex", paths, extract.scan_claude_file, 2, may_open=set(paths))
+    assert multiprocessing.active_children() == [], error       # which still holds every frame
+    con.close()

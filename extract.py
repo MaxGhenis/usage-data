@@ -74,15 +74,16 @@ from __future__ import annotations
 
 import glob
 import json
+import multiprocessing
 import os
-import queue
 import re
 import sqlite3
+import traceback
 from collections import defaultdict
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import closing
 from datetime import date, datetime, timezone
 from functools import cmp_to_key, lru_cache
+from multiprocessing.connection import wait
 from pathlib import Path
 
 from access import openable
@@ -1102,35 +1103,68 @@ def _list_files(roots):
     return out
 
 
+def _scan_worker(scan_fn, tasks, answers):
+    """One scan process: takes lists of paths until the other end closes."""
+    while True:
+        try:
+            paths = tasks.recv()
+        except EOFError:
+            return
+        try:
+            answer = [scan_fn(path) for path in paths], None
+        except Exception as error:
+            answer = None, (error, traceback.format_exc())
+        answers.send(answer)
+
+
 def _scan_files(scan_fn, paths, workers, size=16):
     """Yield (path, scan_fn(path)) in order, scanning in up to ``workers`` processes.
 
-    Every pool here has one process. On Python 3.9 a pool with more can wait
-    forever: it starts them one at a time while a thread of its own reads the
-    list of them, and that thread dies if the list grows meanwhile. Nothing
-    collects the results after that. A process that dies still raises.
+    Close this generator to stop them. Each process has two pipes of its own,
+    and only the calling thread serves them, so a process that dies at any
+    point closes its pipe and raises here. The pools of concurrent.futures can
+    wait forever instead: on Python 3.9 even while they start.
     """
-    if not paths:
-        return
     chunks = [paths[i:i + size] for i in range(0, len(paths), size)]
-    idle = queue.SimpleQueue()
+    waiting = iter(enumerate(chunks))
+    context = multiprocessing.get_context("spawn")
+    processes, busy, done = [], {}, {}
 
-    def scan(chunk):
-        pool = idle.get()
-        try:
-            return list(pool.map(scan_fn, chunk, chunksize=size))
-        finally:
-            idle.put(pool)
+    def hand_out(tasks, answers):
+        number, chunk = next(waiting, (None, None))
+        if chunk:
+            tasks.send(chunk)
+            busy[answers] = number, tasks
 
-    with ExitStack() as pools:
-        count = min(workers, len(chunks))
-        for _ in range(count):
-            pool = pools.enter_context(ProcessPoolExecutor(max_workers=1))
-            pool.map(abs, [0], chunksize=1)     # starts its process now, before the threads below exist
-            idle.put(pool)
-        with ThreadPoolExecutor(max_workers=count) as threads:
-            for chunk, results in zip(chunks, threads.map(scan, chunks)):
-                yield from zip(chunk, results)
+    try:
+        for _ in range(min(workers, len(chunks))):
+            (tasks_out, tasks), (answers, answers_in) = context.Pipe(False), context.Pipe(False)
+            process = context.Process(target=_scan_worker, args=(scan_fn, tasks_out, answers_in), daemon=True)
+            process.start()
+            processes.append(process)
+            # The process now holds the only other ends, so its death closes them.
+            tasks_out.close()
+            answers_in.close()
+            hand_out(tasks, answers)
+        for number, chunk in enumerate(chunks):
+            while number not in done:
+                for answers in wait(list(busy)):
+                    answered, tasks = busy.pop(answers)
+                    try:
+                        results, failure = answers.recv()
+                    except (EOFError, OSError) as lost:
+                        raise RuntimeError("a scan process died") from lost
+                    if failure:
+                        error, where = failure
+                        raise error from RuntimeError(f"in a scan process:\n{where}")
+                    done[answered] = results
+                    hand_out(tasks, answers)
+            yield from zip(chunk, done.pop(number))
+    finally:
+        for process in processes:
+            process.terminate()
+        for process in processes:
+            process.join()
 
 
 def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open, closed=None):
@@ -1177,20 +1211,20 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open
             on_disk.discard(p)
 
     if todo:
-        scanned = _scan_files(scan_fn, [t[0] for t in todo], workers)
-        for (p, size, mtime), (_path, res) in zip(todo, scanned):
-            if res is None:
-                res = {}
-            results[p] = res
-            con.execute(
-                "INSERT OR REPLACE INTO files "
-                "(path, stem, client, size, mtime, present, result, algo) "
-                "VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
-                # Reconciliation derives a Codex file's requests anew each time.
-                (p, Path(p).stem, client, size, mtime,
-                 json.dumps({k: v for k, v in res.items() if k != "events"}), algo),
-            )
-            res["_cache"] = {"algo": algo, "present": True}
+        with closing(_scan_files(scan_fn, [t[0] for t in todo], workers)) as scanned:
+            for (p, size, mtime), (_path, res) in zip(todo, scanned):
+                if res is None:
+                    res = {}
+                results[p] = res
+                con.execute(
+                    "INSERT OR REPLACE INTO files "
+                    "(path, stem, client, size, mtime, present, result, algo) "
+                    "VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
+                    # Reconciliation derives a Codex file's requests anew each time.
+                    (p, Path(p).stem, client, size, mtime,
+                     json.dumps({k: v for k, v in res.items() if k != "events"}), algo),
+                )
+                res["_cache"] = {"algo": algo, "present": True}
         con.commit()
 
     # Rotated/archived files: keep cached results, marked absent.
