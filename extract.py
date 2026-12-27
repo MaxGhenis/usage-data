@@ -1416,27 +1416,33 @@ def reconcile_codex_results(results):
 # Origin classification (human vs automated), via the Logpile ledger.
 # ─────────────────────────────────────────────────────────
 def read_logpile(query, params=()):
-    """The rows of a query on logpile.db, or None after saying why. It never writes.
+    """The rows of a query on logpile.db, or None after saying why.
 
-    SQLite opens a WAL database read-only only while its -wal and -shm files
-    exist, and a sync that ends normally removes them. The database file then
-    holds everything, so it is read as it stands (``immutable``). If a sync
-    starts meanwhile, that answer doesn't count and the query runs again.
+    It writes nothing, not even the files SQLite keeps beside a WAL database.
+    A sync that ends normally removes those, and then ``mode=ro`` alone can't
+    open it. While no -wal file holds anything, the database file is complete
+    and is read as it stands (``immutable``). If that changes during the
+    query, the answer doesn't count and the query runs again.
     """
-    if not LOGPILE_DB.exists():
-        return None
     wal = Path(f"{LOGPILE_DB}-wal")
+
+    def state():
+        file = LOGPILE_DB.stat()
+        try:
+            waiting = wal.stat().st_size
+        except FileNotFoundError:
+            waiting = 0
+        return waiting, file.st_ino, file.st_size, file.st_mtime_ns
+
     for attempt in range(3):
         time.sleep(2 * attempt)
         try:
-            before = LOGPILE_DB.stat()
-            alone = not wal.exists()
-            address = f"{LOGPILE_DB.as_uri()}?mode=ro{'&immutable=1' if alone else ''}"
-            with closing(sqlite3.connect(address, uri=True, timeout=30)) as con:
+            before = state()
+            complete = before[0] == 0
+            how = "immutable=1" if complete else "readonly_shm=1"
+            with closing(sqlite3.connect(f"{LOGPILE_DB.as_uri()}?mode=ro&{how}", uri=True, timeout=30)) as con:
                 rows = con.execute(query, params).fetchall()
-            after = LOGPILE_DB.stat()
-            if not alone or (not wal.exists() and (before.st_size, before.st_mtime_ns)
-                             == (after.st_size, after.st_mtime_ns)):
+            if not complete or state() == before:
                 return rows
             reason = "it changed during the query"
         except (sqlite3.Error, OSError) as error:

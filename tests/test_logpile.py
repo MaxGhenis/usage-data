@@ -1,8 +1,10 @@
 """Logpile's database can be read at any time, is never written, and a failed read changes no figure."""
 
 import json
-import os
+import shutil
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 
 import pytest
@@ -33,6 +35,10 @@ def database(tmp_path, monkeypatch):
     return path
 
 
+def files(database):
+    return {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in database.parent.glob("logpile.db*")}
+
+
 def add(con, name, source, origin, user, assistant):
     con.execute("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (name, source, origin, build_usage.USERNAME, f"{DAY}T10:00:00Z", user, assistant))
@@ -40,19 +46,54 @@ def add(con, name, source, origin, user, assistant):
 
 
 def test_reading_after_a_sync_ended_normally_leaves_no_trace(database):
-    before = database.read_bytes(), database.stat().st_mtime_ns
+    before = files(database)
     assert build_usage.read_msgs_by_day() == COUNTS
     assert extract.load_origin_map() == ORIGINS
-    assert (database.read_bytes(), database.stat().st_mtime_ns) == before
-    assert os.listdir(database.parent) == [database.name]
+    assert files(database) == before and list(before) == [database.name]
 
 
 def test_reading_during_a_sync_sees_what_it_has_saved(database):
+    # The sync is a program of its own, as in life: within one, SQLite shares the open files.
+    script = """if True:
+        import sqlite3, sys
+        con = sqlite3.connect(sys.argv[1])
+        for name in sys.stdin:
+            con.execute("INSERT INTO sessions VALUES (?, 'claudecode', 'human_direct', ?, ?, 1, 1)",
+                        (name.strip(), *sys.argv[2:]))
+            con.commit()
+            print("saved", flush=True)"""
+    with subprocess.Popen([sys.executable, "-c", script, str(database), build_usage.USERNAME, f"{DAY}T10:00:00Z"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1) as sync:
+        for number, name in enumerate(("three", "four", "five"), 1):
+            print(name, file=sync.stdin)
+            assert sync.stdout.readline() == "saved\n"
+            before = files(database)
+            assert before["logpile.db-wal"][0]
+            assert build_usage.read_msgs_by_day()[DAY]["human"]["claude"] == 7 + 2 * number
+            assert extract.load_origin_map()[name] == "human"
+            assert files(database) == before
+        sync.stdin.close()
+
+
+@pytest.mark.parametrize("left", ["both", "both, empty", "no index"])
+def test_reading_after_a_sync_broke_off_writes_nothing(database, tmp_path, monkeypatch, capsys, left):
+    crashed = tmp_path / "crashed" / database.name
+    crashed.parent.mkdir()
     with closing(sqlite3.connect(database)) as sync:
         add(sync, "three", "claudecode", "human_direct", 1, 1)
-        assert database.with_name("logpile.db-wal").stat().st_size > 0
-        assert build_usage.read_msgs_by_day()[DAY]["human"]["claude"] == 9
-        assert extract.load_origin_map() == {**ORIGINS, "three": "human"}
+        if left == "both, empty":
+            sync.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        for name in files(database):
+            if not (left == "no index" and name.endswith("-shm")):
+                shutil.copy2(database.with_name(name), crashed.with_name(name))
+    monkeypatch.setattr(extract, "LOGPILE_DB", crashed)
+    before = files(crashed)
+    rows = extract.read_logpile("SELECT count(*) FROM sessions")
+    if left == "no index":   # what the sync saved last can't be read without writing, so the old figures stay
+        assert rows is None and "logpile.db can't be read" in capsys.readouterr().out
+    else:
+        assert rows == [(3,)]
+    assert files(crashed) == before
 
 
 @pytest.mark.parametrize("ends", [True, False])
@@ -77,8 +118,8 @@ def test_an_answer_from_before_a_sync_does_not_count(database, monkeypatch, ends
     syncs[0].close()
 
 
-@pytest.mark.parametrize("damage", ["gone", "broken"])
-def test_a_failed_read_keeps_the_last_figures(database, tmp_path, monkeypatch, capsys, damage):
+@pytest.mark.parametrize("damage", ["gone", "broken", "closed"])
+def test_a_failed_read_keeps_the_last_figures(database, tmp_path, monkeypatch, capsys, request, damage):
     daily = extract.DailyUsage()
     daily[DAY]["human"]["claude"]["claude-opus-5-6"] = [1_000_000, 0, 0, 0, 10]
     daily[DAY]["automated"]["codex"]["gpt-6.3-astra"] = [1_000_000, 0, 0, 0, 10]
@@ -88,7 +129,16 @@ def test_a_failed_read_keeps_the_last_figures(database, tmp_path, monkeypatch, c
     build_usage.PAGE.write_text(json.dumps(page))
     with closing(sqlite3.connect(":memory:")) as cache:
         assert extract.load_origin_map(cache) == ORIGINS
-        database.unlink() if damage == "gone" else database.write_bytes(b"no database" * 1000)
+        if damage == "gone":
+            database.unlink()
+        elif damage == "broken":
+            database.write_bytes(b"no database" * 1000)
+        else:
+            locked = tmp_path / "locked"
+            locked.mkdir()
+            monkeypatch.setattr(extract, "LOGPILE_DB", database.rename(locked / database.name))
+            locked.chmod(0)
+            request.addfinalizer(lambda: locked.chmod(0o700))
         capsys.readouterr()
 
         again = build_usage.build(daily, build_usage.read_msgs_by_day(), {}, {})
@@ -97,4 +147,4 @@ def test_a_failed_read_keeps_the_last_figures(database, tmp_path, monkeypatch, c
         assert extract.load_origin_map(cache) == ORIGINS
     said = capsys.readouterr().out
     assert "keeping the message counts of the last page" in said
-    assert ("DatabaseError" in said) == (damage == "broken")
+    assert {"gone": "FileNotFoundError", "broken": "DatabaseError", "closed": "PermissionError"}[damage] in said
