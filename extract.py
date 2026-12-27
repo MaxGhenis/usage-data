@@ -1115,16 +1115,19 @@ def _scan_worker(scan_fn, tasks, answers):
         except Exception as error:
             answer = None, (error, traceback.format_exc())
         answers.send(answer)
+        del answer      # it can be large, and the next one takes a while
 
 
 def _scan_files(scan_fn, paths, workers, size=16):
     """Yield (path, scan_fn(path)) in order, scanning in up to ``workers`` processes.
 
     Close this generator to stop them. Each process has two pipes of its own,
-    and only the calling thread serves them, so a process that dies at any
-    point closes its pipe and raises here. The pools of concurrent.futures can
-    wait forever instead: on Python 3.9 even while they start.
+    and only the calling thread serves them, so a process that dies at its work
+    closes its pipe and raises here. The pools of concurrent.futures can wait
+    forever instead: on Python 3.9 even while they start.
     """
+    if workers < 1:
+        raise ValueError("workers must be at least 1")
     chunks = [paths[i:i + size] for i in range(0, len(paths), size)]
     waiting = iter(enumerate(chunks))
     context = multiprocessing.get_context("spawn")
@@ -1152,17 +1155,18 @@ def _scan_files(scan_fn, paths, workers, size=16):
                     answered, tasks = busy.pop(answers)
                     try:
                         results, failure = answers.recv()
+                        if not failure:
+                            hand_out(tasks, answers)
                     except (EOFError, OSError) as lost:
                         raise RuntimeError("a scan process died") from lost
                     if failure:
                         error, where = failure
                         raise error from RuntimeError(f"in a scan process:\n{where}")
                     done[answered] = results
-                    hand_out(tasks, answers)
             yield from zip(chunk, done.pop(number))
     finally:
         for process in processes:
-            process.terminate()
+            process.kill()      # they only read
         for process in processes:
             process.join()
 

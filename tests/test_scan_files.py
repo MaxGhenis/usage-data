@@ -19,7 +19,7 @@ PATHS = [f"/sessions/{n}.jsonl" for n in range(100)]
 def deadline():
     """A test that waits forever fails, and none leaves a process behind."""
     def late(*_):
-        raise TimeoutError("still waiting after two minutes")
+        pytest.fail("still waiting after two minutes")      # no OSError, which the scan would catch
 
     before = signal.signal(signal.SIGALRM, late)
     signal.alarm(120)
@@ -69,18 +69,23 @@ def test_a_dead_process_raises(scan_fn):
         scan(scan_fn)
 
 
-def test_an_idle_process_that_died_raises():
+def test_a_process_killed_from_outside_raises():
     with closing(extract._scan_files(slow_start, PATHS, workers=1, size=7)) as scanned:
         next(scanned)
         for process in multiprocessing.active_children():
             process.kill()
             process.join()
-        with pytest.raises((RuntimeError, BrokenPipeError)):
+        with pytest.raises(RuntimeError, match="a scan process died"):
             list(scanned)
 
 
 def fails(path):
     raise ValueError(path)
+
+
+def test_no_workers_is_an_error():
+    with pytest.raises(ValueError, match="workers"):
+        scan(slow_start, workers=0)
 
 
 def test_an_error_in_the_scan_is_raised():
