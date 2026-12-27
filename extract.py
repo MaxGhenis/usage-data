@@ -1051,7 +1051,9 @@ def scan_claude_file(path: str):
 # Scan cache — per-file results survive source-file rotation.
 # ─────────────────────────────────────────────────────────
 def _cache_conn():
-    con = sqlite3.connect(str(CACHE_DB))
+    # A save waits for whoever is reading the cache. With SQLite's five seconds,
+    # one long query elsewhere ended a refresh of two hours.
+    con = sqlite3.connect(str(CACHE_DB), timeout=600)
     con.execute(
         """CREATE TABLE IF NOT EXISTS files (
                path TEXT PRIMARY KEY,
