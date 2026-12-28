@@ -77,9 +77,16 @@ def import_rows(src, dst):
     for stem, size, raw in dst.execute("SELECT stem, size, result FROM files WHERE client='codex'"):
         result = json.loads(raw)
         day = max(result.get("daily", {}), default="")
-        if not day and result.get("token_stream"):
-            day = extract._utc_day(result["token_stream"][-1][0])
-        for key in {stem, (result.get("meta") or {}).get("session_id") or stem}:
+        if result.get("token_stream"):
+            day = max(day, extract._utc_day(result["token_stream"][-1][0]))
+        thread = (result.get("meta") or {}).get("session_id")
+        keys = {stem, thread} if thread else {stem}
+        if not thread and day:
+            # Only September may still know which thread used this name.
+            keys.update(t for t, in src.execute(
+                "SELECT json_extract(result, '$.meta.session_id') FROM files "
+                "WHERE client='codex' AND algo=3 AND stem=?", (stem,)) if t)
+        for key in keys:
             latest[key] = max(latest[key], day)
         # Bytes are comparable only for the same file, not a differently
         # named backup or a numbered continuation of the thread.

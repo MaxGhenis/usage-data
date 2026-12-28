@@ -318,3 +318,10 @@ def test_returning_archive_counts_each_request_once_in_either_order(history, mor
                     counted = extract.reconcile_codex_results(order)
                     assert [v for _, result in counted.values() for _, _, v, _ in result["events"]] == [
                         extract._codex_vector(u) for u in made]
+
+
+def test_september_can_identify_a_renamed_legacy_row(tmp_path):
+    later = {"daily": {"2026-10-02": {MODEL: [900, 0, 0, 0, 1]}}}
+    source = cache(tmp_path / "v3", {"one.jsonl": SAVED, "alias.jsonl": SAVED})
+    target = cache(tmp_path / "now", {"one.jsonl": LOST, "alias.jsonl": (0, 2, later)})
+    assert import_history(source, target) == 0
