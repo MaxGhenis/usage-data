@@ -45,20 +45,27 @@ def working_zstd(names):
 
 
 def decode(path, scan):
-    """Discard even a valid prefix if the decoder ultimately fails."""
+    """[its size unpacked, its scan], or None: even a valid prefix doesn't count if the decoder ultimately fails."""
+    size = 0
+
+    def lines(source):
+        nonlocal size
+        for line in source:
+            size += len(line)
+            yield line.decode("utf-8", "replace")
+
     try:
         with open(path, "rb") as source, subprocess.Popen(
                 [working_zstd(ZSTD), "-dcq"], stdin=source, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL) as decoder:
-            if scan:
-                lines = (line.decode("utf-8", "replace") for line in decoder.stdout)
-                result = x.scan_codex_file(path[:-4], lines)
-                if result:
-                    result.pop("events", None)
-            else:
-                result = sum(map(len, iter(lambda: decoder.stdout.read(1024 * 1024), b"")))
+            text = lines(decoder.stdout)
+            result = x.scan_codex_file(path[:-4], text) if scan else None
+            for _rest in text:
+                pass
+            if result:
+                result.pop("events", None)
             if not decoder.wait():
-                return result
+                return [size, result]
     except OSError:
         return None
 
@@ -72,13 +79,9 @@ def peak(stream):
     return [max(values) for values in zip(*(e[2] for e in stream))] or [0, 0, 0]
 
 
-def shows_less(stream, other):
-    """Whether a stream lacks usage that the other one shows, before a reset or at its end."""
-    def epochs(events):
-        starts = [0, *(i for i, e in enumerate(events) if e[4]), len(events)]
-        return [sum(peak(events[a:b])) for a, b in zip(starts, starts[1:])]
-    mine, theirs = epochs(stream), epochs(other)
-    return len(mine) < len(theirs) or sum(mine) < sum(theirs)
+def goes_on(scanned, saved):
+    """Whether a file still begins with all the counters that September saw, unchanged."""
+    return [(e[0], e[2]) for e in scanned[:len(saved)]] == [(e[0], e[2]) for e in saved]
 
 
 def convert_v3(stem, saved, known):
@@ -174,10 +177,10 @@ def scan_archives(current, info, live, may_open, workers, say, archives, stats, 
             failure["files"] += 1
             for entry in entries(current[path]):
                 add(failure["months"], *entry)
-        elif path in live:
-            stats["live_decoded"] += 1
-            stats["different_size"] += result != info[path][0]
-        else:
+        elif result[0] != info[path][0]:
+            stats["archive_differs"] += 1  # converted or shortened: no longer the file that the row is from
+        elif path not in live and result[1]:
+            result = result[1]
             stem = Path(path).stem
             if stem not in scans or len(result["token_stream"]) > len(scans[stem]["token_stream"]):
                 scans[stem] = result
@@ -192,10 +195,10 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
     classes = report["classes"] = {k: {} for k in CLASSES}
     unresolved = report["unresolved"] = {"counted": {}, "left_out": {}}
     archives = report["archives"] = {k: {"files": 0, "months": {}} for k in ("closed", "failed")}
-    stats = report["comparison"] = dict(both=0, agree=0, archive_behind=0, later_days_kept=0,
-                                        live_decoded=0, different_size=0)
+    stats = report["comparison"] = dict(both=0, agree=0, archive_differs=0, later_days_kept=0)
     out.mkdir(parents=True, exist_ok=True)
     current, info, saved, names, sizes = {}, {}, {}, defaultdict(set), defaultdict(set)
+    september_sizes = defaultdict(set)
     sql = "FROM files WHERE client='codex'"
     with readonly(cache) as db:
         for path, stem, size, mtime, algo, present, raw in db.execute(
@@ -227,6 +230,7 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
                 "SELECT path, stem, size, mtime " + sql + " AND algo=3 ORDER BY size, mtime, path"):
             if stem not in live_names:
                 saved[stem] = path, size, mtime  # longest of duplicate paths
+                september_sizes[stem].add(size)
     wanted = old.keys() | saved.keys()
     scans = scan_archives(current, info, live, may_open, workers, say, archives, stats,
                           out / "archives.jsonl")
@@ -250,15 +254,20 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
             if scanned and stream:
                 stats["both"] += 1
                 stats["agree"] += scanned[-1][2] == stream[-1][2]
-            # An archive can hold less than was seen of its session before.
-            behind = bool(result) and shows_less(scanned, stream)
-            stats["archive_behind"] += behind
-            if result and not behind and (scanned or not any(sum(e[2]) for e in entries(prior))):
+            # An archive of another size than September's has gone on, or a conversion has shortened it.
+            if result and stream and info[path][0] not in september_sizes[stem] and not goes_on(scanned, stream):
+                stats["archive_differs"] += 1
+                result = None
+            if result and (scanned or not any(sum(e[2]) for e in entries(prior))):
                 kind = "archive"
             elif stream or stem not in old:
                 kind = "september"
                 if stem in old:
                     length, modified = info[path]
+                    if stream:  # days that only the old row has seen
+                        last = x._utc_day(stream[-1][0])
+                        tails[stem] = [e for e in entries(prior) if e[0] > last]
+                        stats["later_days_kept"] += bool(tails[stem])
                     # Copies of one session can differ in size.
                     if length <= size and modified <= mtime and size not in sizes[stem]:
                         errors["September size mismatch"] += 1
@@ -272,10 +281,6 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
             names[thread].add(stem)
             if result.get("token_stream"):
                 known.add(thread)
-                # What the old row has from later days, neither source has seen.
-                last = x._utc_day(result["token_stream"][-1][0])
-                tails[stem] = [e for e in entries(prior) if e[0] > last]
-                stats["later_days_kept"] += bool(tails[stem])
             kinds[stem] = kind
             joint[path] = result
     del current, scans

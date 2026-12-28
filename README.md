@@ -167,8 +167,9 @@ command. Check `report.json` for archive failures, disagreements, and the
 monthly difference between live usage with and without the old parents.
 Keep the per-session audit in `sessions.json` private, and `archives.jsonl` too:
 it holds what was read of each archive, so that a run after an interruption
-goes on from there. An archive that shows less than September had seen of its
-session gives way to September's counters.
+goes on from there. An archive counts only if it has the size that the scan
+cache knows and holds every counter that September saw. Codex can shorten a
+file when it converts it, and then September's counters count.
 
 Install the private `settled.json` beside the scan cache before publishing
 only `codex_history.json` beside `extract.py`. The refresh stops if either

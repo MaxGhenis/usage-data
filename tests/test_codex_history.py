@@ -69,6 +69,9 @@ def fixture(name, n=100):
 
 
 def run(folder, old, saved, allowed=extract.openable, origins=ORIGINS):
+    # Unless a test says otherwise, an archive is the very file that the old row is from.
+    old = {p: (*row, Path(f"{p}.zst").stat().st_size, 1) if len(row) == 2 and Path(f"{p}.zst").exists() else row
+           for p, row in old.items()}
     now = save(folder / "now", old)
     then = save(folder / "then", saved)
     # In these small fixtures any change to either database is a bug.
@@ -87,7 +90,7 @@ def plain_decoder(path, scan):
     data = Path(path).read_bytes()
     if data == b"fail":
         return None
-    return extract.scan_codex_file(path[:-4], data.decode().splitlines()) if scan else len(data)
+    return [len(data), extract.scan_codex_file(path[:-4], data.decode().splitlines()) if scan else None]
 
 
 def archive(path, records):
@@ -102,8 +105,9 @@ def test_decoder_discards_a_valid_prefix_on_error(tmp_path):
     path = tmp_path / "fork.jsonl.zst"
     data = json.dumps(metadata("fork")).encode() + b"\n"
     path.write_bytes(subprocess.check_output(["zstd", "-cq"], input=data))
-    assert tool.decode(str(path), True)["meta"]["session_id"] == "fork"
-    assert tool.decode(str(path), False) == len(data)
+    size, result = tool.decode(str(path), True)
+    assert (size, result["meta"]["session_id"]) == (len(data), "fork")
+    assert tool.decode(str(path), False) == [len(data), None]
     path.write_bytes(path.read_bytes() + b"broken")
     assert tool.decode(str(path), True) is None
 
@@ -141,8 +145,7 @@ def test_classes_overlap_duplicates_privacy_and_failures(tmp_path, monkeypatch):
     assert sessions["both"]["class"] == "archive"
     assert sessions["broken"]["class"] == "kept"
     assert sessions["broken"]["reasons"] == ["unverified_old_days"]
-    assert report["comparison"] == dict(both=1, agree=1, archive_behind=0, later_days_kept=0,
-                                       live_decoded=1, different_size=1)
+    assert report["comparison"] == dict(both=1, agree=1, archive_differs=0, later_days_kept=0)
     for k in ("closed", "failed"):
         assert report["archives"][k]["files"] == 1
         assert report["archives"][k]["months"]["2026-07"]["tokens"] == 1000000
@@ -435,15 +438,23 @@ def test_uncertain_amounts_and_dollars_split_across_both_sides(tmp_path):
             "tokens": n * 11, "cost": extract.cost_usd(MODEL, [10 * n, 0, 0, 0, n], DAY)}
 
 
-@pytest.mark.parametrize("kept, counted, kind", [(0, 303, "september"), (1, 303, "september"), (3, 303, "archive")])
-def test_an_archive_that_shows_less_gives_way_to_september(tmp_path, monkeypatch, kept, counted, kind):
+@pytest.mark.parametrize("change, row_from, kind, counted", [
+    ("none", "the archive", "archive", 303), ("went on", "the archive", "archive", 404),
+    ("converted", "September", "september", 303), ("converted", "the archive", "september", 303)])
+def test_an_archive_counts_only_if_it_holds_what_was_seen_before(
+        tmp_path, monkeypatch, change, row_from, kind, counted):
+    # Codex can shorten a file and stamp its lines anew when it converts it.
     monkeypatch.setattr(tool, "decode", plain_decoder)
     path, header = tmp_path / "sample.jsonl", [metadata("sample"), context()]
-    made, _ = counters([[100, 0, 1]] * 3, DAY)
-    saved = {path: (3, v3(header + made))}
-    _, report, sessions = run(tmp_path, {path: (2, OLD)}, saved, {archive(path, header + made[:kept])})
-    assert (sessions["sample"]["tokens"], sessions["sample"]["class"]) == (counted, kind)
-    assert report["comparison"]["archive_behind"] == (kind == "september")
+    made, total = counters([[100, 0, 1]] * 3, DAY)
+    now = {"none": made, "went on": made + counters([[100, 0, 1]], DAY, total)[0],
+           "converted": [{**made[2], "timestamp": LATER + "T00:00:00Z"}]}[change]
+    packed = archive(path, header + now)
+    then, size = sum(len(json.dumps(r)) + 1 for r in header + made), Path(packed).stat().st_size
+    old = {path: (2, OLD, size if row_from == "the archive" else then, 2)}
+    _, report, sessions = run(tmp_path, old, {path: (3, v3(header + made), then, 1)}, {packed})
+    assert (sessions["sample"]["class"], sessions["sample"]["tokens"]) == (kind, counted)
+    assert report["comparison"]["archive_differs"] == (change == "converted")
 
 
 def test_an_archive_without_counters_does_not_erase_old_usage(tmp_path, monkeypatch):
@@ -526,22 +537,6 @@ def test_an_interrupted_run_goes_on_where_it_was(tmp_path, monkeypatch):
     assert run(tmp_path, old, {}, allowed)[0]["stamp"]["tokens"]["archive"] == {"2026-07": 5304}
 
 
-RESET = token([0, 0, 0], [0, 0, 0], DAY + "T03:00:00Z")
-
-
-@pytest.mark.parametrize("saved_resets, packed_resets, kind", [(1, 0, "september"), (1, 1, "archive"), (0, 1, "archive")])
-def test_an_archive_that_lost_a_reset_gives_way_to_september(tmp_path, monkeypatch, saved_resets, packed_resets, kind):
-    # Each half counts from zero, and the second one alone reaches the higher total.
-    monkeypatch.setattr(tool, "decode", plain_decoder)
-    path, header = tmp_path / "sample.jsonl", [metadata("sample"), context()]
-    first, second = token([100, 0, 1], [100, 0, 1]), token([2000, 0, 2], [2000, 0, 2], DAY + "T04:00:00Z")
-    lines = lambda resets: header + ([first, RESET] if resets else []) + [second]
-    _, _, sessions = run(tmp_path, {path: (2, OLD)}, {path: (3, v3(lines(saved_resets)))},
-                         {archive(path, lines(packed_resets))})
-    assert sessions["sample"]["class"] == kind
-    assert sessions["sample"]["tokens"] == (2103 if saved_resets or packed_resets else 2002)
-
-
 def test_an_archive_that_ends_before_the_old_row_keeps_its_later_days(tmp_path, monkeypatch):
     monkeypatch.setattr(tool, "decode", plain_decoder)
     path, header = tmp_path / "sample.jsonl", [metadata("sample"), context()]
@@ -580,3 +575,14 @@ def test_a_fork_settled_before_its_first_request_bills_only_its_own(tmp_path, re
     assert json.loads((tmp_path / "settled.json").read_text())["fork"] == [0, 0, 0]
     scan(paths[1], fork + [task(LATER + "T01:00:00Z"), token([3000, 0, 6], [2000, 0, 5], LATER + "T01:01:00Z")])
     assert sum(refresh(paths[1])[LATER]["automated"]["codex"][MODEL]) == 2005
+
+
+def test_a_request_that_a_conversion_moved_to_another_day_counts_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(tool, "decode", plain_decoder)
+    path, header = tmp_path / "sample.jsonl", [metadata("sample"), context()]
+    made = [token([100, 0, 1], [100, 0, 1]), token([300, 0, 3], [200, 0, 2], LATER + "T01:00:00Z")]
+    moved = [made[0], {**made[1], "timestamp": DAY + "T05:00:00Z"}]
+    prior = {"daily": {DAY: {MODEL: [100, 0, 0, 0, 1]}, LATER: {MODEL: [200, 0, 0, 0, 2]}}}
+    _, report, sessions = run(tmp_path, {path: (2, prior, 7, 2)}, {path: (3, v3(header + made))},
+                              {archive(path, header + moved)})
+    assert sessions["sample"]["tokens"] == 303 and report["comparison"]["later_days_kept"] == 0
