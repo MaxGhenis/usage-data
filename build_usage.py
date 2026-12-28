@@ -41,7 +41,6 @@ from __future__ import annotations
 import json
 import glob
 import os
-import sqlite3
 import sys
 import urllib.request
 from datetime import datetime, date, timedelta, timezone
@@ -53,17 +52,16 @@ from zoneinfo import ZoneInfo
 from access import openable
 from extract import (
     HUMAN_ORIGINS,
-    LOGPILE_DB,
     N_FIELDS,
     RATE_CHANGES,
     PRICING,
     _cache_conn,
-    connect_logpile_ro,
     cost_usd,
     _extract_daily,
     _list_files,
     _session_stem,
     _session_text,
+    read_logpile,
     resolve_price,
     session_files,
 )
@@ -102,7 +100,7 @@ def prompt_files():
     return [str(history)] if history.exists() else [], claude, codex
 
 
-def read_sessions(workers=8):
+def read_sessions(workers=4):
     """(usage by day, prompts by date), asking access.py once about every file.
 
     If there is no prompt source, or a client has some and all are closed, the
@@ -217,6 +215,21 @@ def _version(stat):
     return stat.st_size, stat.st_mtime, PROMPT_ALGO
 
 
+def _records(lines):
+    """The JSON objects among these lines.
+
+    Not every .jsonl file in the clients' folders is a session: programs keep
+    lists and other data there too. Such a line must not stop the page.
+    """
+    for line in lines:
+        try:
+            obj = json.loads(line)
+        except (ValueError, RecursionError):  # damaged, empty, or nested too deeply
+            continue
+        if isinstance(obj, dict):
+            yield obj
+
+
 # Fixed, because a day keeps its highest count. If the days moved with the Mac's
 # time zone, some prompts would end up counting on two of them.
 HISTORY_ZONE = ZoneInfo("America/New_York")
@@ -225,15 +238,9 @@ HISTORY_ZONE = ZoneInfo("America/New_York")
 def _history_prompts(lines):
     """{day: prompts} in Claude's prompt history."""
     counts = Counter()
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        display = (obj.get("display") or "").strip()
-        if not display or display in _CLAUDE_SKIP_DISPLAY:
+    for obj in _records(lines):
+        display = obj.get("display")
+        if not isinstance(display, str) or not display.strip() or display.strip() in _CLAUDE_SKIP_DISPLAY:
             continue
         ts_ms = obj.get("timestamp", 0)
         try:
@@ -247,19 +254,13 @@ def _history_prompts(lines):
 def _claude_prompts(lines):
     """{day: prompts} in one Claude session file."""
     counts = Counter()
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+    for obj in _records(lines):
         if obj.get("type") != "user":
             continue
         if obj.get("isSidechain") or obj.get("userType") != "external":
             continue
-        msg = obj.get("message", {})
-        if msg.get("role") != "user":
+        msg = obj.get("message")
+        if not isinstance(msg, dict) or msg.get("role") != "user":
             continue
         content = msg.get("content", "")
         if isinstance(content, list) and all(
@@ -282,25 +283,21 @@ def _codex_prompts(lines):
     """{day: prompts} in one Codex session file."""
     counts = Counter()
     header = next(lines, "")
-    try:
-        first = json.loads(header)
-    except json.JSONDecodeError:
+    first = next(_records([header]), None)
+    if first is None:
         return counts
     is_new_format = first.get("type") == "session_meta"
     if is_new_format:
-        source = first.get("payload", {}).get("source")
+        payload = first.get("payload")
+        source = payload.get("source") if isinstance(payload, dict) else None
         if isinstance(source, dict) or source == "exec":
             return counts
-        for line in chain([header], lines):
-            if '"user_message"' not in line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+        for obj in _records(lines):
+            payload = obj.get("payload")
             if (
                 obj.get("type") == "event_msg"
-                and obj.get("payload", {}).get("type") == "user_message"
+                and isinstance(payload, dict)
+                and payload.get("type") == "user_message"
             ):
                 ts = obj.get("timestamp", "")
                 try:
@@ -315,13 +312,7 @@ def _codex_prompts(lines):
             ).date()
         except Exception:
             return counts
-        for line in chain([header], lines):
-            if not line.strip():
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+        for obj in chain([first], _records(lines)):
             if obj.get("type") != "message" or obj.get("role") != "user":
                 continue
             content = obj.get("content", [])
@@ -331,7 +322,9 @@ def _codex_prompts(lines):
                 for c in content:
                     if not isinstance(c, dict):
                         continue
-                    txt = c.get("text", "")
+                    txt = c.get("text")
+                    if not isinstance(txt, str):
+                        continue
                     if txt.startswith("<environment_context>") or txt.startswith(
                         "<user_instructions>"
                     ):
@@ -349,36 +342,27 @@ def _codex_prompts(lines):
 # Message counts, from the Logpile ledger (session-start-day attribution;
 # counts only, not used for cost).
 # ─────────────────────────────────────────────────────────
-def read_msgs_by_day():
-    if not LOGPILE_DB.exists():
-        return {}
-    rows = None
-    for attempt in range(3):
-        try:
-            con = connect_logpile_ro()
-            rows = con.execute(
-                """
-                SELECT substr(first_timestamp, 1, 10) AS day,
-                       source,
-                       session_origin AS origin,
-                       SUM(user_message_count + assistant_message_count) AS msgs
-                FROM sessions
-                WHERE username = ? AND first_timestamp IS NOT NULL AND first_timestamp != ''
-                GROUP BY day, source, origin
-                """,
-                (USERNAME,),
-            ).fetchall()
-            con.close()
-            break
-        except sqlite3.Error:
-            import time
+PAGE = Path(__file__).resolve().parent / "usage.json"
 
-            time.sleep(2 * (attempt + 1))
+
+def read_msgs_by_day():
+    rows = read_logpile(
+        """
+        SELECT substr(first_timestamp, 1, 10) AS day,
+               source,
+               session_origin AS origin,
+               SUM(user_message_count + assistant_message_count) AS msgs
+        FROM sessions
+        WHERE username = ? AND first_timestamp IS NOT NULL AND first_timestamp != ''
+        GROUP BY day, source, origin
+        """,
+        (USERNAME,),
+    )
     if rows is None:
-        # Ledger locked by a concurrent sync; message counts are cosmetic,
-        # so skip them this cycle rather than failing the build.
-        print("  (logpile.db locked; skipping message counts this run)")
-        return {}
+        print("  (keeping the message counts of the last page)")
+        return {day["date"]: {group: {client: figures["msgs"] for client, figures in day[group].items()}
+                              for group in ("human", "automated")}
+                for day in json.loads(PAGE.read_text())["daily"]}
     out = defaultdict(lambda: {"human": defaultdict(int), "automated": defaultdict(int)})
     for day, source, origin, msgs in rows:
         client = "claude" if source == "claudecode" else "codex" if source == "codex" else "other"
@@ -674,12 +658,11 @@ def main():
     leaderboards = fetch_leaderboards()
     output = build(daily_usage, msgs_by_day, prompts_by_date, leaderboards)
 
-    out_path = Path(__file__).resolve().parent / "usage.json"
-    with open(out_path, "w") as f:
+    with open(PAGE, "w") as f:
         json.dump(output, f, indent=2, default=str)
 
     s = output["summary"]
-    print(f"\nWrote {out_path}")
+    print(f"\nWrote {PAGE}")
     for r in output["pricing"]["unpriced"]:
         print(
             f"WARNING: {r['client']} model {r['model']} has no PRICING tier; "
