@@ -81,7 +81,9 @@ def import_rows(src, dst):
             day = extract._utc_day(result["token_stream"][-1][0])
         for key in {stem, (result.get("meta") or {}).get("session_id") or stem}:
             latest[key] = max(latest[key], day)
-            largest[key] = max(largest[key], size)
+        # Bytes are comparable only for the same file, not a differently
+        # named backup or a numbered continuation of the thread.
+        largest[stem] = max(largest[stem], size)
 
     later, larger = set(), set()
 
@@ -91,7 +93,7 @@ def import_rows(src, dst):
             return False
         thread = result["meta"].get("session_id") or stem
         newer = max(latest[stem], latest[thread]) > extract._utc_day(stream[-1][0])
-        bigger = max(largest[stem], largest[thread]) > size
+        bigger = largest[stem] > size
         if newer:
             later.add(thread)
         if bigger:
