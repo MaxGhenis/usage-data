@@ -415,6 +415,14 @@ def fetch_leaderboards():
     return {"tokscale": tokscale, "straude": straude}
 
 
+def _is_day(text):
+    """Whether this is a day of the calendar, written like 2026-12-28."""
+    try:
+        return date.fromisoformat(text).isoformat() == text
+    except (TypeError, ValueError):
+        return False
+
+
 def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
     if not daily_usage:
         return None
@@ -425,7 +433,7 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
     model_days: dict[tuple, dict] = {}
 
     for day, groups in daily_usage.items():
-        if not day or len(day) != 10:
+        if not _is_day(day):
             continue
         row = by_date.setdefault(
             day,
@@ -572,13 +580,13 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
     by_model_out.sort(key=lambda r: -r["all"]["cost"])
 
     # What each model did on each day. The website adds up any stretch of days from this, a calendar year included.
-    # Costs keep four decimals, so that sums over many small days still match the totals.
+    # Costs stay unrounded (ten decimals), so that a sum over many days rounds to the same cent as the totals here.
     by_model_daily = [
         {
             "client": row["client"],
             "model": row["model"],
             "days": [
-                [day, v["human"][0], round(v["human"][1], 4), v["automated"][0], round(v["automated"][1], 4)]
+                [day, v["human"][0], round(v["human"][1], 10), v["automated"][0], round(v["automated"][1], 10)]
                 for day, v in sorted(model_days[row["client"], row["model"]].items())
                 if v["human"][0] or v["automated"][0]
             ],
