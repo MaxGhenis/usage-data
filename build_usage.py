@@ -29,6 +29,8 @@ Output schema (daily buckets unchanged; additive pricing/accounting metadata):
   "summary": {week, month, lifetime},
   "byModel": [ {client, model, priceSource, human:{tokens,cost},
                 automated:{tokens,cost}, all:{tokens,cost}} ],
+  "byModelDaily": [ {client, model, days: [[date, human tokens, human cost,
+                automated tokens, automated cost], ...]} ],
   "pricing": {note, models:[...], unpriced:[{client, model, tokens}]},
   "accounting": {codex:{unresolvedFiles, unresolvedTokens, legacyCacheOnlyTokens,
                         closedFiles}, claude:{closedFiles}},
@@ -426,6 +428,14 @@ def fetch_leaderboards():
     return {"tokscale": tokscale, "straude": straude}
 
 
+def _is_day(text):
+    """Whether this is a day of the calendar, written like 2026-12-28."""
+    try:
+        return date.fromisoformat(text).isoformat() == text
+    except (TypeError, ValueError):
+        return False
+
+
 def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
     if not daily_usage:
         return None
@@ -433,9 +443,10 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
     generated_at = datetime.now(timezone.utc)
     by_date: dict[str, dict] = {}
     by_model: dict[tuple, dict] = {}
+    model_days: dict[tuple, dict] = {}
 
     for day, groups in daily_usage.items():
-        if not day or len(day) != 10:
+        if not _is_day(day):
             continue
         row = by_date.setdefault(
             day,
@@ -477,6 +488,10 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
                     )
                     mrow[group]["tokens"] += tokens
                     mrow[group]["cost"] += cost
+
+                    used = model_days.setdefault(mk, {}).setdefault(day, {"human": [0, 0.0], "automated": [0, 0.0]})
+                    used[group][0] += tokens
+                    used[group][1] += cost
 
     for day, groups in msgs_by_day.items():
         row = by_date.get(day)
@@ -577,6 +592,21 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
         )
     by_model_out.sort(key=lambda r: -r["all"]["cost"])
 
+    # What each model did on each day. The website adds up any stretch of days from this, a calendar year included.
+    # Costs stay unrounded (ten decimals), so that a sum over many days rounds to the same cent as the totals here.
+    by_model_daily = [
+        {
+            "client": row["client"],
+            "model": row["model"],
+            "days": [
+                [day, v["human"][0], round(v["human"][1], 10), v["automated"][0], round(v["automated"][1], 10)]
+                for day, v in sorted(model_days[row["client"], row["model"]].items())
+                if v["human"][0] or v["automated"][0]
+            ],
+        }
+        for row in by_model_out
+    ]
+
     # Models with usage but no PRICING tier are published at $0 and listed
     # here, so a new model generation shows up instead of being silently
     # mispriced (see extract.resolve_price).
@@ -610,6 +640,7 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
         "daily": daily_rows,
         "summary": summary,
         "byModel": by_model_out,
+        "byModelDaily": by_model_daily,
         "pricing": {
             "note": (
                 "Costs computed at public API list prices (standard tier; "
