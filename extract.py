@@ -1346,10 +1346,13 @@ def _codex_files(results):
         # does not change accounting.
         cache, stream = result.get("_cache", {}), result.get("token_stream", [])
         thread = result.get("meta", {}).get("session_id")
-        return (bool(cache.get("present", os.path.exists(path))),
+        # A converted archive can be a restamped subset of a saved stream.
+        # Compare shorter streams against longer ones, even if only the
+        # shorter file is still on disk. Legacy totals can't be reconciled.
+        return (0 if _from_older_scan(result) else len(stream),
+                bool(cache.get("present", os.path.exists(path))),
                 cache.get("algo", CODEX_SCAN_ALGO if stream else 0),
-                bool(thread) and thread in _session_stem(path),
-                len(stream))
+                bool(thread) and thread in _session_stem(path))
 
     def tokens(_path, result):
         return sum(sum(v) for models in result.get("daily", {}).values()

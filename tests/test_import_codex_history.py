@@ -285,3 +285,34 @@ def test_v3_native_copy_and_equal_requests_count_once(same_second, prefix, reque
         assert [v for _, _, v, _ in counted["child"][1]["events"]] == expected
         assert [v for _, _, v, _ in counted["parent"][1]["events"]] == [
             extract._codex_vector(u) for u in prefix + requests * 2]
+
+
+@settings(max_examples=6, deadline=None)
+@example(history=[[100, 40, 10], [80, 0, 5]], more=[[25, 5, 2]])
+@given(history=usages, more=usages)
+def test_returning_archive_counts_each_request_once_in_either_order(history, more):
+    if len(history) == 1:
+        history = history * 2
+    header = [metadata("one"), context()]
+    old, base = counters(history, PARENT)
+    extra, _ = counters(more, CHILD, base)
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        saved = v3_scan(header + old)
+        source = cache(root / "v3", {"then/one.jsonl": (0, 3, saved)})
+        target = cache(root / "now", {})
+        import_history(source, target)
+        path = root / "one.jsonl"
+        for part in (old, old + extra, old[:1], old[1:]):
+            for restamped in (True, False):
+                lines = [{**r, "timestamp": f"{CHILD}T00:00:00Z"} for r in part] if restamped else part
+                scan(path, header + lines)
+                compressed = str(archive(path))
+                with patch.object(extract, "_scan_files", _in_process), \
+                        closing(sqlite3.connect(target)) as con:
+                    results = cached(con, [compressed])
+                made = history + (more if len(part) > len(old) else [])
+                for order in (results, dict(reversed(results.items()))):
+                    counted = extract.reconcile_codex_results(order)
+                    assert [v for _, result in counted.values() for _, _, v, _ in result["events"]] == [
+                        extract._codex_vector(u) for u in made]
