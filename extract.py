@@ -1013,11 +1013,12 @@ def scan_claude_file(path: str):
                     obj = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if obj.get("type") != "assistant":
+                # Not every .jsonl file in Claude's folder is a session.
+                if not isinstance(obj, dict) or obj.get("type") != "assistant":
                     continue
-                msg = obj.get("message", {})
-                usage = msg.get("usage")
-                if not usage:
+                msg = obj.get("message")
+                usage = msg.get("usage") if isinstance(msg, dict) else None
+                if not usage or not isinstance(usage, dict):
                     continue
                 model = msg.get("model") or "(unknown)"
                 if model == "<synthetic>":

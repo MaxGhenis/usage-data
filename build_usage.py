@@ -212,6 +212,21 @@ def _version(stat):
     return stat.st_size, stat.st_mtime, PROMPT_ALGO
 
 
+def _records(lines):
+    """The JSON objects among these lines.
+
+    Not every .jsonl file in the clients' folders is a session: programs keep
+    lists and other data there too. Such a line must not stop the page.
+    """
+    for line in lines:
+        try:
+            obj = json.loads(line)
+        except (ValueError, RecursionError):  # damaged, empty, or nested too deeply
+            continue
+        if isinstance(obj, dict):
+            yield obj
+
+
 # Fixed, because a day keeps its highest count. If the days moved with the Mac's
 # time zone, some prompts would end up counting on two of them.
 HISTORY_ZONE = ZoneInfo("America/New_York")
@@ -220,15 +235,9 @@ HISTORY_ZONE = ZoneInfo("America/New_York")
 def _history_prompts(lines):
     """{day: prompts} in Claude's prompt history."""
     counts = Counter()
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        display = (obj.get("display") or "").strip()
-        if not display or display in _CLAUDE_SKIP_DISPLAY:
+    for obj in _records(lines):
+        display = obj.get("display")
+        if not isinstance(display, str) or not display.strip() or display.strip() in _CLAUDE_SKIP_DISPLAY:
             continue
         ts_ms = obj.get("timestamp", 0)
         try:
@@ -242,19 +251,13 @@ def _history_prompts(lines):
 def _claude_prompts(lines):
     """{day: prompts} in one Claude session file."""
     counts = Counter()
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+    for obj in _records(lines):
         if obj.get("type") != "user":
             continue
         if obj.get("isSidechain") or obj.get("userType") != "external":
             continue
-        msg = obj.get("message", {})
-        if msg.get("role") != "user":
+        msg = obj.get("message")
+        if not isinstance(msg, dict) or msg.get("role") != "user":
             continue
         content = msg.get("content", "")
         if isinstance(content, list) and all(
@@ -277,25 +280,21 @@ def _codex_prompts(lines):
     """{day: prompts} in one Codex session file."""
     counts = Counter()
     header = next(lines, "")
-    try:
-        first = json.loads(header)
-    except json.JSONDecodeError:
+    first = next(_records([header]), None)
+    if first is None:
         return counts
     is_new_format = first.get("type") == "session_meta"
     if is_new_format:
-        source = first.get("payload", {}).get("source")
+        payload = first.get("payload")
+        source = payload.get("source") if isinstance(payload, dict) else None
         if isinstance(source, dict) or source == "exec":
             return counts
-        for line in chain([header], lines):
-            if not line.strip():
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+        for obj in _records(lines):
+            payload = obj.get("payload")
             if (
                 obj.get("type") == "event_msg"
-                and obj.get("payload", {}).get("type") == "user_message"
+                and isinstance(payload, dict)
+                and payload.get("type") == "user_message"
             ):
                 ts = obj.get("timestamp", "")
                 try:
@@ -310,13 +309,7 @@ def _codex_prompts(lines):
             ).date()
         except Exception:
             return counts
-        for line in chain([header], lines):
-            if not line.strip():
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+        for obj in chain([first], _records(lines)):
             if obj.get("type") != "message" or obj.get("role") != "user":
                 continue
             content = obj.get("content", [])
@@ -326,7 +319,9 @@ def _codex_prompts(lines):
                 for c in content:
                     if not isinstance(c, dict):
                         continue
-                    txt = c.get("text", "")
+                    txt = c.get("text")
+                    if not isinstance(txt, str):
+                        continue
                     if txt.startswith("<environment_context>") or txt.startswith(
                         "<user_instructions>"
                     ):
