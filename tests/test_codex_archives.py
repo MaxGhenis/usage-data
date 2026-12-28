@@ -40,6 +40,21 @@ def cached(con, files):
         algo=extract.CODEX_SCAN_ALGO, may_open=set(files))
 
 
+def test_archived_non_records_do_not_hide_prompts_or_usage(tmp_path):
+    path = tmp_path / "one.jsonl"
+    usage = [100, 40, 20]
+    scan(path, [metadata("one"), context(), prompt(), ["user_message", "token_count"],
+                {"type": "event_msg", "payload": ["user_message"]}, None,
+                token(usage, usage), prompt()])
+    compressed = str(archive(path))
+    path.unlink()
+    counts = build_usage._count_prompts(([], [], [compressed]), {compressed})
+    assert counts["2026-07-02"]["codex"] == 2
+    daily = extract.DailyUsage()
+    extract.aggregate_codex({compressed: extract.scan_codex_file(compressed)}, daily, {})
+    assert total_daily(daily) == [60, 0, 0, 40, 20]
+
+
 def test_archive_replaces_old_scan_and_keeps_origin_and_prompts(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "cache.sqlite")

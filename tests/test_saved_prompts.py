@@ -14,6 +14,7 @@ from hypothesis import HealthCheck, given, settings, strategies as st
 
 import build_usage
 import extract
+from test_codex_archives import archive
 
 DAYS = ("2026-10-01", "2026-10-02")
 
@@ -166,6 +167,32 @@ def test_two_files_of_one_session_add_up_also_when_one_goes(mac, client):
     assert mac.count()[client] == (5, 3)
     second.rename(first)
     assert mac.count()[client] == (5, 3)
+
+
+def test_saved_plain_and_archived_counts_share_one_daily_maximum(mac, monkeypatch):
+    plain = mac.write("codex", (3, 1))
+    assert mac.count()["codex"] == (3, 1)
+    other = mac.write("codex", (2, 4), place=1)
+    compressed = archive(other)
+    other.unlink()
+
+    reads, reader = [], build_usage._session_text
+
+    def record(path):
+        reads.append(Path(path))
+        return reader(path)
+
+    monkeypatch.setattr(build_usage, "_session_text", record)
+    assert mac.count()["codex"] == (3, 4)  # saved plain file and new archive
+    assert mac.count()["codex"] == (3, 4)  # both saved
+    assert reads == [compressed]
+    assert {row[0] for row in mac.rows("prompt_files")} == {str(plain), str(compressed)}
+
+    plain.unlink()
+    new = mac.write("codex", (2, 1), "new")
+    assert mac.count()["codex"] == (4, 5)  # the old plain row cannot add to today's files
+    assert reads == [compressed, new]
+    assert sorted(mac.rows("prompt_days")) == [("codex", DAYS[0], 4), ("codex", DAYS[1], 5)]
 
 
 @both

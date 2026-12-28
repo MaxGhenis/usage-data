@@ -14,6 +14,7 @@ import build_usage
 import extract
 import lane_share
 from codex_sessions import Codex
+from test_codex_archives import archive
 
 CLOSE = "def closed(paths):\n    return {p for p in paths if '/closed' in p}\n"
 
@@ -50,7 +51,7 @@ def opened(home, monkeypatch):
     seen, real = [], builtins.open
 
     def spy(file, *args, **kwargs):
-        if str(file).endswith(".jsonl"):
+        if str(file).endswith((".jsonl", ".jsonl.zst")):
             seen.append(os.path.relpath(file, home))
         return real(file, *args, **kwargs)
 
@@ -171,6 +172,34 @@ def write_codex_prompts(home):
     (folder / "rollout.jsonl").write_text("".join(json.dumps(line) + "\n" for line in (
         {"type": "session_meta", "payload": {"source": "cli"}},
         {"type": "event_msg", "timestamp": "2026-10-01T10:00:00Z", "payload": {"type": "user_message"}})))
+
+
+def test_one_access_decision_covers_archives_for_usage_and_prompts(home, opened, rules, monkeypatch):
+    write_codex_prompts(home)
+    folder = home / ".codex/sessions"
+    plain = folder / "rollout.jsonl"
+    allowed = archive(plain)
+    plain.unlink()
+    refused = folder / "closed.jsonl.zst"
+    refused.write_bytes(allowed.read_bytes())
+    monkeypatch.setattr(extract, "CODEX_ROOTS", [folder])
+    monkeypatch.setattr(extract, "load_origin_map", lambda con: {})
+    rules.write_text(CLOSE)
+    asked = []
+
+    def check(paths):
+        asked.append(list(paths))
+        return access.openable(asked[-1])
+
+    monkeypatch.setattr(build_usage, "openable", check)
+    monkeypatch.setattr(extract, "openable", check)
+    daily, prompts = build_usage.read_sessions()
+    expected = [allowed, refused, *home.glob(".claude/projects/*/*.jsonl")]
+    assert len(asked) == 1 and sorted(asked[0]) == sorted(map(str, expected))
+    assert opened.count(str(allowed.relative_to(home))) == 2
+    assert not any("closed" in name for name in opened)
+    assert daily.accounting["codex"]["closedFiles"] == 1
+    assert prompts["2026-10-01"]["codex"] == 1
 
 
 @pytest.mark.parametrize("closed", ["", ".claude/", ".codex/"])

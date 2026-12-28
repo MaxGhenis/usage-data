@@ -11,6 +11,8 @@ from multiprocessing.connection import Connection
 import pytest
 
 import extract
+from test_codex_archives import archive, cached
+from test_codex_inheritance import context, scan as write_session, token
 
 PATHS = [f"/sessions/{n}.jsonl" for n in range(100)]
 
@@ -92,6 +94,28 @@ def test_an_error_in_the_scan_is_raised():
     with pytest.raises(ValueError, match=PATHS[0]) as raised:
         scan(fails, PATHS[:1])
     assert "in fails" in str(raised.value.__cause__)
+
+
+def remove_before_reading(path):
+    os.unlink(path)
+    return extract.scan_codex_file(path)
+
+
+def test_an_archive_lost_in_a_worker_keeps_its_counters_in_this_run(tmp_path):
+    plain = tmp_path / "one.jsonl"
+    write_session(plain, [context(), token([100, 40, 20], [100, 40, 20])])
+    path = str(archive(plain))
+    with closing(extract._cache_conn()) as con:
+        previous = cached(con, [path])[path]["token_stream"]
+        assert previous
+        with open(path, "ab") as changed:
+            changed.write(b"x")  # force a new scan after stat()
+        results = extract._scan_with_cache(con, "codex", [path], remove_before_reading,
+                                           workers=1, algo=extract.CODEX_SCAN_ALGO, may_open={path})
+        assert not os.path.exists(path)
+        assert results[path]["token_stream"] == previous
+        assert not results[path]["_cache"]["present"]
+        assert con.execute("SELECT stem, present FROM files").fetchall() == [("one", 0)]
 
 
 def test_a_database_error_leaves_no_process(tmp_path, monkeypatch):
