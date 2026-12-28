@@ -5,7 +5,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -68,7 +68,7 @@ def fixture(name, n=100):
     return v3([metadata(name), context(), token([n, 0, 1], [n, 0, 1])])
 
 
-def run(folder, old, saved, allowed=extract.openable, origins=ORIGINS):
+def run(folder, old, saved, allowed=extract.openable, origins=ORIGINS, refused=None):
     # Unless a test says otherwise, an archive is the very file that the old row is from.
     old = {p: (*row, Path(f"{p}.zst").stat().st_size, 1) if len(row) == 2 and Path(f"{p}.zst").exists() else row
            for p, row in old.items()}
@@ -78,9 +78,11 @@ def run(folder, old, saved, allowed=extract.openable, origins=ORIGINS):
     before = now.read_bytes(), then.read_bytes()
     # The scan processes don't know what a test has patched.
     with patch.object(extract, "_scan_files", lambda fn, items, workers: ((i, fn(i)) for i in items)):
-        tool.settle(now, then, folder, allowed, origins, workers=1, say=lambda _: None)
+        with pytest.raises(ValueError, match=refused) if refused else nullcontext():
+            tool.settle(now, then, folder, allowed, origins, workers=1, say=lambda _: None)
     assert before == (now.read_bytes(), then.read_bytes())
-    public = json.loads((folder / "codex_history.json").read_text())
+    assert (folder / "codex_history.json").exists() == (not refused)
+    public = None if refused else json.loads((folder / "codex_history.json").read_text())
     report = json.loads((folder / "report.json").read_text())
     private = [json.loads(line) for line in (folder / "sessions.json").read_text().splitlines()]
     return public, report, {r["stem"]: r for r in private}
@@ -145,7 +147,8 @@ def test_classes_overlap_duplicates_privacy_and_failures(tmp_path, monkeypatch):
     assert sessions["both"]["class"] == "archive"
     assert sessions["broken"]["class"] == "kept"
     assert sessions["broken"]["reasons"] == ["unverified_old_days"]
-    assert report["comparison"] == dict(both=1, agree=1, archive_differs=0, later_days_kept=0)
+    assert report["comparison"] == dict(both=1, agree=1, archive_differs=0,
+                                       live_archive_differs=0, later_days_kept=0)
     for k in ("closed", "failed"):
         assert report["archives"][k]["files"] == 1
         assert report["archives"][k]["months"]["2026-07"]["tokens"] == 1000000
@@ -452,9 +455,26 @@ def test_an_archive_counts_only_if_it_holds_what_was_seen_before(
     packed = archive(path, header + now)
     then, size = sum(len(json.dumps(r)) + 1 for r in header + made), Path(packed).stat().st_size
     old = {path: (2, OLD, size if row_from == "the archive" else then, 2)}
-    _, report, sessions = run(tmp_path, old, {path: (3, v3(header + made), then, 1)}, {packed})
+    _, report, sessions = run(tmp_path, old, {path: (3, v3(header + made), then, 1)}, {packed},
+                              refused="1" if change == "converted" else None)
     assert (sessions["sample"]["class"], sessions["sample"]["tokens"]) == (kind, counted)
     assert report["comparison"]["archive_differs"] == (change == "converted")
+
+
+def test_an_archive_of_the_shorter_copy_is_not_taken_for_the_longer_one(tmp_path, monkeypatch):
+    monkeypatch.setattr(tool, "decode", plain_decoder)
+    header = [metadata("sample"), context()]
+    made, _ = counters([[100, 0, 1]] * 3, DAY)
+    size = lambda lines: sum(len(json.dumps(r)) + 1 for r in lines)
+    old, saved, packed = {}, {}, set()
+    for folder, lines in (("long", header + made), ("short", header + made[:1])):
+        path = tmp_path / folder / "sample.jsonl"
+        old[path], saved[path] = (2, OLD, size(lines), 1), (3, v3(lines), size(lines), 1)
+        if folder == "short":
+            packed.add(archive(path, lines))
+    for order in (1, -1):
+        _, _, sessions = run(tmp_path, dict(list(old.items())[::order]), saved, packed)
+        assert sessions["sample"]["tokens"] == 303 and sessions["sample"]["class"] == "september"
 
 
 def test_an_archive_without_counters_does_not_erase_old_usage(tmp_path, monkeypatch):
@@ -542,10 +562,10 @@ def test_an_archive_that_ends_before_the_old_row_keeps_its_later_days(tmp_path, 
     path, header = tmp_path / "sample.jsonl", [metadata("sample"), context()]
     made, _ = counters([[100, 0, 1]], DAY)
     prior = {"daily": {**OLD["daily"], LATER: {MODEL: [3, 0, 0, 2, 1]}}}
-    public, report, sessions = run(tmp_path, {path: (2, prior, 11, 2)}, {path: (3, v3(header + made))},
-                                   {archive(path, header + made)})
+    _, report, sessions = run(tmp_path, {path: (2, prior, 11, 2)}, {path: (3, v3(header + made))},
+                                   {archive(path, header + made)}, refused="1")
     assert sessions["sample"]["days"] == {DAY: 101, LATER: 6}
-    assert public["stamp"]["unresolved"]["counted"] == 6 and report["comparison"]["later_days_kept"] == 1
+    assert report["unresolved"]["counted"]["2026-09"]["tokens"] == 6 and report["comparison"]["later_days_kept"] == 1
 
 
 @pytest.mark.parametrize("spawn", [False, True])
@@ -584,5 +604,5 @@ def test_a_request_that_a_conversion_moved_to_another_day_counts_once(tmp_path, 
     moved = [made[0], {**made[1], "timestamp": DAY + "T05:00:00Z"}]
     prior = {"daily": {DAY: {MODEL: [100, 0, 0, 0, 1]}, LATER: {MODEL: [200, 0, 0, 0, 2]}}}
     _, report, sessions = run(tmp_path, {path: (2, prior, 7, 2)}, {path: (3, v3(header + made))},
-                              {archive(path, header + moved)})
+                              {archive(path, header + moved)}, refused="1")
     assert sessions["sample"]["tokens"] == 303 and report["comparison"]["later_days_kept"] == 0

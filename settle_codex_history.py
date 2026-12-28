@@ -178,12 +178,13 @@ def scan_archives(current, info, live, may_open, workers, say, archives, stats, 
             for entry in entries(current[path]):
                 add(failure["months"], *entry)
         elif result[0] != info[path][0]:
-            stats["archive_differs"] += 1  # converted or shortened: no longer the file that the row is from
+            # Converted or shortened: no longer the file that the row is from.
+            stats["live_archive_differs" if path in live else "archive_differs"] += 1
         elif path not in live and result[1]:
-            result = result[1]
+            size, result = result
             stem = Path(path).stem
-            if stem not in scans or len(result["token_stream"]) > len(scans[stem]["token_stream"]):
-                scans[stem] = result
+            if stem not in scans or len(result["token_stream"]) > len(scans[stem][1]["token_stream"]):
+                scans[stem] = size, result
     return scans
 
 
@@ -195,10 +196,10 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
     classes = report["classes"] = {k: {} for k in CLASSES}
     unresolved = report["unresolved"] = {"counted": {}, "left_out": {}}
     archives = report["archives"] = {k: {"files": 0, "months": {}} for k in ("closed", "failed")}
-    stats = report["comparison"] = dict(both=0, agree=0, archive_differs=0, later_days_kept=0)
+    stats = report["comparison"] = dict(both=0, agree=0, archive_differs=0,
+                                        live_archive_differs=0, later_days_kept=0)
     out.mkdir(parents=True, exist_ok=True)
     current, info, saved, names, sizes = {}, {}, {}, defaultdict(set), defaultdict(set)
-    september_sizes = defaultdict(set)
     sql = "FROM files WHERE client='codex'"
     with readonly(cache) as db:
         for path, stem, size, mtime, algo, present, raw in db.execute(
@@ -230,7 +231,6 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
                 "SELECT path, stem, size, mtime " + sql + " AND algo=3 ORDER BY size, mtime, path"):
             if stem not in live_names:
                 saved[stem] = path, size, mtime  # longest of duplicate paths
-                september_sizes[stem].add(size)
     wanted = old.keys() | saved.keys()
     scans = scan_archives(current, info, live, may_open, workers, say, archives, stats,
                           out / "archives.jsonl")
@@ -242,7 +242,7 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
         for stem in sorted(wanted):
             path = old.get(stem) or saved[stem][0]
             prior = current.get(path, {})
-            result, stream = scans.pop(stem, None), []
+            (packed, result), stream = scans.pop(stem, (None, None)), []
             if stem in saved:
                 source, size, mtime = saved[stem]
                 raw, = db.execute("SELECT result FROM files WHERE path=?", (source,)).fetchone()
@@ -255,8 +255,8 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
                 stats["both"] += 1
                 stats["agree"] += scanned[-1][2] == stream[-1][2]
             # An archive of another size than September's has gone on, or a conversion has shortened it.
-            if result and stream and info[path][0] not in september_sizes[stem] and not goes_on(scanned, stream):
-                stats["archive_differs"] += 1
+            if result and stream and packed != size and not goes_on(scanned, stream):
+                stats["archive_differs"] += not goes_on(stream, scanned)  # it isn't just a shorter copy
                 result = None
             if result and (scanned or not any(sum(e[2]) for e in entries(prior))):
                 kind = "archive"
@@ -284,6 +284,8 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
             kinds[stem] = kind
             joint[path] = result
     del current, scans
+    # None on the machine this was made for. What such a file has lost or moved, nobody can tell.
+    errors["archives that are not the file seen before"] = stats["archive_differs"]
     errors["threads with two names"] = sum(len(v) > 1 and not v.isdisjoint(wanted) for v in names.values())
     for path, r in joint.items():
         stem = Path(path).stem
