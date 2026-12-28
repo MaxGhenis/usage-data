@@ -48,7 +48,9 @@ import urllib.request
 from datetime import datetime, date, timedelta, timezone
 from pathlib import Path
 from collections import Counter, defaultdict
+from functools import reduce
 from itertools import chain
+from operator import or_
 from zoneinfo import ZoneInfo
 
 import extract
@@ -179,6 +181,12 @@ def _prompts_in(con, saved, files, count, session):
 
     ``session`` says which files are copies of each other. They count once.
     """
+    def last_count(path):
+        """What was last counted in this session, under whichever name, or None."""
+        known = [Counter(json.loads(days)) for other, (_, days) in saved.items()
+                 if session(other) == session(path)]
+        return dict(reduce(or_, known)) if known else None
+
     found, read, missing = {}, 0, 0
     for path in files:
         stat = None
@@ -196,14 +204,11 @@ def _prompts_in(con, saved, files, count, session):
                 if read % SAVE_EVERY == 0:
                     con.commit()  # a first run reads every file, so keep what it has done
         except OSError:
-            if not path.endswith(".jsonl.zst"):
-                continue
-            if path not in saved:
+            if stat is None or not path.endswith(".jsonl.zst") or not os.path.exists(path):
+                continue  # gone since the listing
+            days = last_count(path)
+            if days is None:
                 missing += 1
-                continue
-            if stat is None:
-                continue
-            days = json.loads(saved[path][1])
         if days:
             found[path] = stat, days
     con.commit()

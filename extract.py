@@ -1352,7 +1352,7 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open
         else:
             on_disk.discard(p)
 
-    missing = 0
+    unread = []
     if todo:
         with closing(_scan_files(scan_fn, [t[0] for t in todo], workers)) as scanned:
             for (p, size, mtime), (_path, res) in zip(todo, scanned):
@@ -1360,7 +1360,7 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open
                     # Unreadable or incomplete: keep the last scan and retry on the next run.
                     on_disk.discard(p)
                     if p not in cached and p.endswith(".jsonl.zst"):
-                        missing += 1
+                        unread.append(p)
                     continue
                 results[p] = res
                 con.execute(
@@ -1386,7 +1386,10 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open
         [(1 if p in on_disk else 0, p) for p in cached],
     )
     con.commit()
-    _check_archives(missing)
+    if unread:
+        # One that has moved away isn't damaged, and the plain file may have been counted.
+        known = {_session_stem(p) for p in results}
+        _check_archives(sum(_session_stem(p) not in known and os.path.exists(p) for p in unread))
     return results
 
 

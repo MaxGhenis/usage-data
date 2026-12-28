@@ -291,3 +291,51 @@ def test_input_progress_restarts_ten_minutes_of_short_waits(tmp_path):
         assert [next(waits) for _ in range(600)] == [1] * 600
         with pytest.warns(UserWarning, match="progress"), pytest.raises(OSError):
             next(waits)
+
+
+@pytest.mark.parametrize("reader", ["usage", "prompts"])
+@pytest.mark.parametrize("change, stops", [
+    ("vanish before it is read", False), ("vanish while it is read", False),
+    ("damage after the plain file was counted", False), ("damage", True)])
+def test_only_a_damaged_archive_that_was_never_counted_stops_the_refresh(
+        tmp_path, monkeypatch, reader, change, stops):
+    monkeypatch.setattr(extract, "_scan_files", _in_process)
+    plain = tmp_path / "one.jsonl"
+    scan(plain, [metadata("one"), context(), prompt(), token([100, 40, 20], [100, 40, 20])])
+    other = tmp_path / "other.jsonl"
+    scan(other, [metadata("other"), context(), prompt(), token([10, 0, 1], [10, 0, 1])])
+    con = extract._cache_conn()
+
+    def read(*paths):
+        files = list(map(str, paths))
+        if reader == "usage":
+            daily = extract.DailyUsage()
+            extract.aggregate_codex(cached(con, files), daily, {})
+            return sum(total_daily(daily))
+        return build_usage._count_prompts(([], [], files), set(files))["2026-07-02"]["codex"]
+
+    try:
+        both = read(plain, other) if "after" in change else None
+        alone = None if both else read(other)
+        packed = archive(plain)
+        plain.unlink()
+        if change == "vanish before it is read":
+            packed.unlink()
+        elif change == "vanish while it is read":
+            real = extract._session_text
+
+            def vanishing(path):
+                if str(path) == str(packed) and packed.exists():
+                    packed.unlink()
+                return real(path)
+            monkeypatch.setattr(extract, "_session_text", vanishing)
+            monkeypatch.setattr(build_usage, "_session_text", vanishing)
+        else:
+            packed.write_bytes(packed.read_bytes()[:-2])
+        if stops:
+            with pytest.raises(RuntimeError, match=r"^1 .*archive"):
+                read(packed, other)
+        else:
+            assert read(packed, other) == (both or alone)
+    finally:
+        con.close()
