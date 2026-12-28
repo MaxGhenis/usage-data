@@ -165,11 +165,14 @@ once with the two scan caches and a separate output directory. The tool
 uses the cache's saved origins, the machine's access rules and the `zstd`
 command. Check `report.json` for archive failures, disagreements, and the
 monthly difference between live usage with and without the old parents.
-Keep the per-session audit in `sessions.json` private.
+Keep the per-session audit in `sessions.json` private, and `archives.jsonl` too:
+it holds what was read of each archive, so that a run after an interruption
+goes on from there. An archive that shows less than September had seen of its
+session gives way to September's counters.
 
 Install the private `settled.json` beside the scan cache before publishing
 only `codex_history.json` beside `extract.py`. The refresh stops if either
-required file cannot be read. When a session returns, only increases beyond
+required file cannot be read or if the two were not made together. When a session returns, only increases beyond
 its saved total count. Where only daily amounts survived, that total is an
 estimate. A reset makes the cutoff ambiguous, so a returning session with
 a known reset is left out and reported as unresolved.

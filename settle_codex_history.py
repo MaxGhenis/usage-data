@@ -2,12 +2,12 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
 import subprocess
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import date
 from functools import lru_cache
@@ -61,6 +61,15 @@ def decode(path, scan):
                 return result
     except OSError:
         return None
+
+
+def read_archive(task):
+    return decode(*task)
+
+
+def peak(stream):
+    """The highest counters. A counter can go back a little without starting again."""
+    return [max(values) for values in zip(*(e[2] for e in stream))] or [0, 0, 0]
 
 
 def convert_v3(stem, saved, known):
@@ -124,31 +133,45 @@ def private(path, records):
     Path(f.name).replace(path)
 
 
-def scan_archives(current, info, live, may_open, workers, say, archives, stats):
+def scan_archives(current, info, live, may_open, workers, say, archives, stats, done):
+    """Reading takes most of the time, so ``done`` keeps every result for a run after an interruption."""
     paths = [p + ".zst" for p in current if Path(p + ".zst").is_file()]
     allowed = set(map(str, may_open(paths) if callable(may_open) else may_open))
-    scans = {}
-
-    def read(path):
-        if path in allowed:
-            return decode(path, path[:-4] not in live)
-
-    say(f"Checking {len(paths)} archives")
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for archive, result in zip(paths, pool.map(read, paths)):
-            path = archive[:-4]
-            if result is None:
-                failure = archives["failed" if archive in allowed else "closed"]
-                failure["files"] += 1
-                for entry in entries(current[path]):
-                    add(failure["months"], *entry)
-            elif path in live:
-                stats["live_decoded"] += 1
-                stats["different_size"] += result != info[path][0]
-            else:
-                stem = Path(path).stem
-                if stem not in scans or len(result["token_stream"]) > len(scans[stem]["token_stream"]):
-                    scans[stem] = result
+    scans, results, versions = {}, {}, {}
+    for path in allowed.intersection(paths):
+        stat = os.stat(path)
+        versions[path] = [stat.st_size, stat.st_mtime, x.CODEX_SCAN_ALGO, path[:-4] not in live]
+    if done.exists():
+        for line in done.read_text().splitlines():
+            try:
+                path, version, result = json.loads(line)
+            except ValueError:
+                continue  # cut off
+            if versions.get(path) == version:
+                results[path] = result
+    todo = [(p, versions[p][-1]) for p in paths if p in versions and p not in results]
+    say(f"Checking {len(paths)} archives, {len(results)} of them read before")
+    with open(os.open(done, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as f, \
+            closing(x._scan_files(read_archive, todo, workers)) as scanned:
+        print(file=f)  # ends a line that was cut off
+        for (path, _scan), result in scanned:
+            results[path] = result
+            if result is not None:
+                print(json.dumps([path, versions[path], result]), file=f, flush=True)
+    for archive in paths:
+        path, result = archive[:-4], results.pop(archive, None)
+        if result is None:
+            failure = archives["failed" if archive in allowed else "closed"]
+            failure["files"] += 1
+            for entry in entries(current[path]):
+                add(failure["months"], *entry)
+        elif path in live:
+            stats["live_decoded"] += 1
+            stats["different_size"] += result != info[path][0]
+        else:
+            stem = Path(path).stem
+            if stem not in scans or len(result["token_stream"]) > len(scans[stem]["token_stream"]):
+                scans[stem] = result
     return scans
 
 
@@ -160,7 +183,8 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
     classes = report["classes"] = {k: {} for k in CLASSES}
     unresolved = report["unresolved"] = {"counted": {}, "left_out": {}}
     archives = report["archives"] = {k: {"files": 0, "months": {}} for k in ("closed", "failed")}
-    stats = report["comparison"] = dict(both=0, agree=0, live_decoded=0, different_size=0)
+    stats = report["comparison"] = dict(both=0, agree=0, archive_behind=0, live_decoded=0, different_size=0)
+    out.mkdir(parents=True, exist_ok=True)
     current, info, saved, names, sizes = {}, {}, {}, defaultdict(set), defaultdict(set)
     sql = "FROM files WHERE client='codex'"
     with readonly(cache) as db:
@@ -194,7 +218,8 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
             if stem not in live_names:
                 saved[stem] = path, size, mtime  # longest of duplicate paths
     wanted = old.keys() | saved.keys()
-    scans = scan_archives(current, info, live, may_open, workers, say, archives, stats)
+    scans = scan_archives(current, info, live, may_open, workers, say, archives, stats,
+                          out / "archives.jsonl")
     joint = live.copy()
     kinds, tails = {}, {}
     live_ids = {r.get("meta", {}).get("session_id") for r in live.values()} - {None}
@@ -211,12 +236,15 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
                 stream = snapshot.get("token_stream", [])
                 if snapshot.get("meta", {}).get("session_id"):
                     names[snapshot["meta"]["session_id"]].add(stem)
-            if result:
+            scanned = result["token_stream"] if result else []
+            if scanned and stream:
+                stats["both"] += 1
+                stats["agree"] += scanned[-1][2] == stream[-1][2]
+            # An archive can hold less than was seen of its session before.
+            behind = bool(result) and sum(peak(scanned)) < sum(peak(stream))
+            stats["archive_behind"] += behind
+            if result and not behind and (scanned or not any(sum(e[2]) for e in entries(prior))):
                 kind = "archive"
-                if stream:
-                    stats["both"] += 1
-                    scanned = result["token_stream"]
-                    stats["agree"] += bool(scanned and scanned[-1][2] == stream[-1][2])
             elif stream or stem not in old:
                 kind = "september"
                 if stem in old:
@@ -232,9 +260,7 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
                 kind = "kept" if any(sum(e[2]) for e in entries(prior)) else "empty"
                 result = {"daily": prior.get("daily", {}), "meta": prior.get("meta", {})}
             # Even an empty old row must survive the reconciler's file selection.
-            match = x._UUID.search(stem)
-            thread = result["meta"].get("session_id") or (match.group() if match else stem)
-            result["meta"]["session_id"] = thread
+            thread = result["meta"]["session_id"] = x._codex_thread(stem, result["meta"])
             names[thread].add(stem)
             if result.get("token_stream"):
                 known.add(thread)
@@ -266,7 +292,7 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
         thread = meta["session_id"]
         reasons = r.get("accounting", {}).get("unresolvedReasons", [])
         days, cost = Counter(), 0.0
-        total = list(stream[-1][2]) if stream else [0, 0, 0]
+        total = peak(stream)
         # Daily-only amounts have no request sizes. Estimate the last
         # counter by adding them to the last observed total, if any.
         tail = tails.get(stem, [])
@@ -309,9 +335,9 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
                  unresolved={k: sum(row["tokens"] for row in t.values()) for k, t in unresolved.items()},
                  unresolved_files=uncertain, legacy=legacy)
     history = dict(stamp=stamp, rows=[[*key, v] for key, v in sorted(rows.items())])
-    out.mkdir(parents=True, exist_ok=True)
     private(out / "sessions.json", sessions)
     private(out / "settled.json", [totals])
+    stamp["settled_sha256"] = digest(out / "settled.json")
     (out / "report.json").write_text(json.dumps({**report, "stamp": stamp}, indent=2))
     say(stamp["sessions"])
     if refused:

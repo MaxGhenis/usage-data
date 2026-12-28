@@ -73,6 +73,7 @@ cache.
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import multiprocessing
 import os
@@ -1660,6 +1661,12 @@ def aggregate_codex(results, daily, origin_map):
     return reconciled
 
 
+def _codex_thread(stem, meta):
+    """A file's thread id: from its first line or else from its name."""
+    named = _UUID.search(stem)
+    return meta.get("session_id") or (named.group() if named else stem)
+
+
 def _add_codex_history(results, daily):
     """Add the public vectors and mark any returning files before reconciliation."""
     try:
@@ -1667,12 +1674,10 @@ def _add_codex_history(results, daily):
     except FileNotFoundError:
         return results
     stamp = history["stamp"]
-    settled = json.loads(CACHE_DB.with_name("settled.json").read_text())
-    if (not isinstance(settled, dict) or len(settled) != sum(stamp["sessions"].values())
-            or any(v is not None and (not isinstance(v, list) or len(v) != 3
-                                      or any(type(n) is not int or n < 0 for n in v))
-                   for v in settled.values())):
-        raise ValueError("settled.json does not cover Codex history")
+    private = CACHE_DB.with_name("settled.json").read_bytes()
+    if hashlib.sha256(private).hexdigest() != stamp["settled_sha256"]:
+        raise ValueError("settled.json was not made with this Codex history")
+    settled = json.loads(private)
     accounting = daily.accounting["codex"]
     accounting["unresolvedFiles"] += stamp["unresolved_files"]
     accounting["unresolvedTokens"] += sum(stamp["unresolved"].values())
@@ -1694,9 +1699,7 @@ def _add_codex_history(results, daily):
     live = {}
     for path, result in results.items():
         if result["_cache"]["algo"] >= CODEX_HISTORY_VERSION:
-            thread = result.get("meta", {}).get("session_id") or Path(path).stem
-            if thread not in settled:
-                thread = Path(path).stem
+            thread = _codex_thread(Path(path).stem, result.get("meta", {}))
             if thread in settled:
                 result = dict(result, _settled=settled[thread])
             live[path] = result

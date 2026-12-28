@@ -73,7 +73,9 @@ def run(folder, old, saved, allowed=extract.openable, origins=ORIGINS):
     then = save(folder / "then", saved)
     # In these small fixtures any change to either database is a bug.
     before = now.read_bytes(), then.read_bytes()
-    tool.settle(now, then, folder, allowed, origins, workers=1, say=lambda _: None)
+    # The scan processes don't know what a test has patched.
+    with patch.object(extract, "_scan_files", lambda fn, items, workers: ((i, fn(i)) for i in items)):
+        tool.settle(now, then, folder, allowed, origins, workers=1, say=lambda _: None)
     assert before == (now.read_bytes(), then.read_bytes())
     public = json.loads((folder / "codex_history.json").read_text())
     report = json.loads((folder / "report.json").read_text())
@@ -139,7 +141,8 @@ def test_classes_overlap_duplicates_privacy_and_failures(tmp_path, monkeypatch):
     assert sessions["both"]["class"] == "archive"
     assert sessions["broken"]["class"] == "kept"
     assert sessions["broken"]["reasons"] == ["unverified_old_days"]
-    assert report["comparison"] == dict(both=1, agree=1, live_decoded=1, different_size=1)
+    assert report["comparison"] == dict(both=1, agree=1, archive_behind=0,
+                                       live_decoded=1, different_size=1)
     for k in ("closed", "failed"):
         assert report["archives"][k]["files"] == 1
         assert report["archives"][k]["months"]["2026-07"]["tokens"] == 1000000
@@ -430,3 +433,94 @@ def test_uncertain_amounts_and_dollars_split_across_both_sides(tmp_path):
     for key, n in (("counted", 1), ("left_out", 9)):
         assert report["unresolved"][key][DAY[:7]] == {
             "tokens": n * 11, "cost": extract.cost_usd(MODEL, [10 * n, 0, 0, 0, n], DAY)}
+
+
+@pytest.mark.parametrize("kept, counted, kind", [(0, 303, "september"), (1, 303, "september"), (3, 303, "archive")])
+def test_an_archive_that_shows_less_gives_way_to_september(tmp_path, monkeypatch, kept, counted, kind):
+    monkeypatch.setattr(tool, "decode", plain_decoder)
+    path, header = tmp_path / "sample.jsonl", [metadata("sample"), context()]
+    made, _ = counters([[100, 0, 1]] * 3, DAY)
+    saved = {path: (3, v3(header + made))}
+    _, report, sessions = run(tmp_path, {path: (2, OLD)}, saved, {archive(path, header + made[:kept])})
+    assert (sessions["sample"]["tokens"], sessions["sample"]["class"]) == (counted, kind)
+    assert report["comparison"]["archive_behind"] == (kind == "september")
+
+
+def test_an_archive_without_counters_does_not_erase_old_usage(tmp_path, monkeypatch):
+    monkeypatch.setattr(tool, "decode", plain_decoder)
+    path = tmp_path / "sample.jsonl"
+    public, _, sessions = run(tmp_path, {path: (2, OLD)}, {}, {archive(path, [metadata("sample"), context()])})
+    assert sessions["sample"]["class"] == "kept"
+    assert public["stamp"]["unresolved"]["counted"] == sessions["sample"]["tokens"] == 1000000
+
+
+NAME = "rollout-2026-07-02T01-00-00-0197c5e6-0000-7000-8000-000000000001"
+
+
+@pytest.mark.parametrize("change", ["no header", "counter went back"])
+def test_an_unchanged_session_adds_nothing_when_it_returns(tmp_path, refresh, change):
+    path, thread = tmp_path / f"{NAME}.jsonl", NAME[-36:]
+    lines = [metadata(thread), context(), *counters([[100, 40, 10], [100, 40, 10]], DAY)[0]]
+    if change == "counter went back":
+        lines.append(token([150, 60, 15], [50, 20, 5], DAY + "T02:00:00Z"))
+    run(tmp_path, {path: (2, OLD)}, {path: (3, v3(lines))})
+    settled = refresh()
+    assert sum(settled[DAY]["automated"]["codex"][MODEL]) == 220
+    scan(path, lines[change == "no header":])
+    assert refresh(path) == settled
+
+
+def test_the_private_file_must_be_the_one_made_with_the_public_one(tmp_path, refresh):
+    path = tmp_path / "sample.jsonl"
+    run(tmp_path, {path: (2, OLD)}, {path: (3, fixture("sample"))})
+    refresh()
+    private = tmp_path / "settled.json"
+    private.write_text(private.read_text().replace("sample", "simple"))
+    with pytest.raises(ValueError, match="settled.json"):
+        refresh()
+
+
+def test_what_children_copied_beyond_the_parents_saved_end_is_uncertain(tmp_path):
+    # September has the parent only up to its second request. Both children copied four.
+    made, total = counters([[100, 0, 1]] * 4, DAY)
+    header, created = [metadata("parent"), context()], LATER + "T00:00:00Z"
+    saved = {"parent.jsonl": (3, v3(header + made[:2]))}
+    for name in ("one", "two"):
+        lines = [metadata(name, "parent", ts=created), metadata("parent"), context(),
+                 *[{**line, "timestamp": created} for line in made], task(LATER + "T01:00:00Z"),
+                 *counters([[1000, 0, 5]], LATER, total)[0]]
+        saved[f"{name}.jsonl"] = (3, v3(lines))
+    public, _, sessions = run(tmp_path, {}, saved)
+    assert sessions["parent"]["tokens"] == 202 and not sessions["parent"]["reasons"]
+    for name in ("one", "two"):
+        assert sessions[name]["tokens"] >= 1005 and sessions[name]["reasons"]
+    beyond = sum(s["tokens"] for s in sessions.values()) - 202 - 2 * 1005
+    assert 0 <= beyond <= sum(public["stamp"]["unresolved"].values())
+
+
+def test_an_interrupted_run_goes_on_where_it_was(tmp_path, monkeypatch):
+    read = []
+
+    def counting(path, scan):
+        read.append(Path(path).name)
+        if len(read) == 3:
+            raise KeyboardInterrupt
+        return plain_decoder(path, scan)
+
+    monkeypatch.setattr(tool, "decode", counting)
+    old, allowed = {}, set()
+    for name in "abcd":
+        path = tmp_path / f"{name}.jsonl"
+        old[path] = (2, OLD)
+        allowed.add(archive(path, [metadata(name), context(), token([100, 0, 1], [100, 0, 1])]))
+    with pytest.raises(KeyboardInterrupt):
+        run(tmp_path, old, {}, allowed)
+    with open(tmp_path / "archives.jsonl", "a") as f:
+        f.write('{"path": "cut o')
+    public, _, _ = run(tmp_path, old, {}, allowed)
+    assert public["stamp"]["tokens"]["archive"] == {"2026-07": 404}
+    assert sorted(read) == ["a.jsonl.zst", "b.jsonl.zst", "c.jsonl.zst", "c.jsonl.zst", "d.jsonl.zst"]
+    assert (tmp_path / "archives.jsonl").stat().st_mode & 0o777 == 0o600
+    # A changed archive is read again.
+    archive(tmp_path / "a.jsonl", [metadata("a"), context(), token([5000, 0, 1], [5000, 0, 1])])
+    assert run(tmp_path, old, {}, allowed)[0]["stamp"]["tokens"]["archive"] == {"2026-07": 5304}
