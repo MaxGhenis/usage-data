@@ -192,6 +192,44 @@ def test_refuses_bad_publication(tmp_path, error, monkeypatch):
     with pytest.raises(ValueError, match=error + r": 1"):
         run(tmp_path, old, saved, origins={} if error == "empty origin map" else ORIGINS)
     assert not (tmp_path / "codex_history.json").exists()
+    # The one run on the real files is long, so a refusal still leaves its figures.
+    if error != "empty origin map":
+        report = json.loads((tmp_path / "report.json").read_text())
+        assert [n for k, n in report["refused"].items() if error in k] == [1]
+        assert report["published"] and (tmp_path / "sessions.json").exists()
+
+
+def test_a_refusal_takes_away_an_earlier_file(tmp_path):
+    saved = {"sample.jsonl": (3, fixture("sample"))}
+    run(tmp_path, {"sample.jsonl": (2, OLD)}, saved)
+    with pytest.raises(ValueError, match="size mismatch"):
+        run(tmp_path, {"sample.jsonl": (2, OLD, 8, 1)}, saved)
+    assert not (tmp_path / "codex_history.json").exists()
+
+
+@pytest.mark.parametrize("first", ["a", "b"])
+def test_a_shorter_copy_with_the_same_usage_is_no_mismatch(tmp_path, first):
+    copies = {"a": (2, OLD, 8, 1), "b": (2, OLD, 10, 1)}
+    old = {f"{'x' if k == first else 'y'}/sample.jsonl": row for k, row in copies.items()}
+    public, _, _ = run(tmp_path, old, {"x/sample.jsonl": (3, fixture("sample"))})
+    assert public["stamp"]["sessions"]["september"] == 1
+
+
+def test_a_live_thread_with_two_files_is_none_of_its_business(tmp_path):
+    live = {"meta": {"session_id": "live"}, "daily": {}}
+    old = {"live.jsonl": (5, live), "live_second.jsonl": (5, live), "sample.jsonl": (2, OLD)}
+    public, report, _ = run(tmp_path, old, {"sample.jsonl": (3, fixture("sample"))})
+    assert public["stamp"]["tokens"]["september"] == {"2026-07": 101} and report["refused"] == {}
+
+
+@pytest.mark.parametrize("tool_there", ["none", "broken"])
+def test_without_a_working_decoder_it_stops_before_it_starts(tmp_path, monkeypatch, tool_there):
+    # launchd's PATH has no Homebrew. Every archive would look damaged, and the old figures would stay.
+    archive(tmp_path / "sample.jsonl", [metadata("sample")])
+    monkeypatch.setattr(tool, "ZSTD", ("/bin/cat",) if tool_there == "broken" else (str(tmp_path / "none"),))
+    with pytest.raises(ValueError, match="zstd"):
+        run(tmp_path, {str(tmp_path / "sample.jsonl"): (2, OLD)}, {})
+    assert not (tmp_path / "report.json").exists()
 
 
 def test_v3_native_in_the_copy_and_later_equal_request(tmp_path):

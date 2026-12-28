@@ -3,12 +3,14 @@ import argparse
 import hashlib
 import json
 import re
+import shutil
 import sqlite3
 import subprocess
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import date
+from functools import lru_cache
 from itertools import chain
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -16,6 +18,7 @@ from tempfile import NamedTemporaryFile
 import extract as x
 
 CLASSES = ("archive", "september", "empty", "kept")
+ZSTD = ("zstd", "/opt/homebrew/bin/zstd", "/usr/local/bin/zstd")  # launchd's PATH has no Homebrew
 
 
 def readonly(path):
@@ -30,11 +33,22 @@ def digest(path):
     return sha.hexdigest()
 
 
+@lru_cache(maxsize=None)
+def working_zstd(names):
+    """A zstd that works. Without one every archive would look damaged, and the old figures would stay."""
+    sample = bytes.fromhex("28b52ffd04581900006f6b0ad26083cb")  # "ok" and a newline
+    for binary in filter(None, map(shutil.which, names)):
+        if subprocess.run([binary, "-dcq"], input=sample, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL).stdout == b"ok\n":
+            return binary
+    raise ValueError("no working zstd")
+
+
 def decode(path, scan):
     """Discard even a valid prefix if the decoder ultimately fails."""
     try:
         with open(path, "rb") as source, subprocess.Popen(
-                ["zstd", "-dcq"], stdin=source, stdout=subprocess.PIPE,
+                [working_zstd(ZSTD), "-dcq"], stdin=source, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL) as decoder:
             if scan:
                 lines = (line.decode("utf-8", "replace") for line in decoder.stdout)
@@ -100,12 +114,7 @@ def check_parts(whole, *parts):
                         for k in ("tokens", "cost"))
         row = whole.get(month, {})
         bad += tokens != row.get("tokens", 0) or abs(cost - row.get("cost", 0)) > 0.0001
-    refuse({"months whose parts do not add up": bad})
-
-
-def refuse(errors):
-    if any(errors.values()):
-        raise ValueError(", ".join(f"{k}: {n}" for k, n in errors.items() if n))
+    return bad
 
 
 def private(path, records):
@@ -144,14 +153,15 @@ def scan_archives(current, info, live, may_open, workers, say, archives, stats):
 
 
 def settle(cache, september, out, may_open, origins, workers=4, say=print):
-    refuse({"empty origin map": int(not origins)})
-    out = Path(out)
+    if not origins:
+        raise ValueError("empty origin map: 1")
+    out, errors = Path(out), Counter()  # each kind of error keeps codex_history.json from being written
     report = {key: {} for key in ("published", "old", "file", "live_with_history", "live_alone")}
     classes = report["classes"] = {k: {} for k in CLASSES}
     unresolved = report["unresolved"] = {"counted": {}, "left_out": {}}
     archives = report["archives"] = {k: {"files": 0, "months": {}} for k in ("closed", "failed")}
     stats = report["comparison"] = dict(both=0, agree=0, live_decoded=0, different_size=0)
-    current, info, saved, names = {}, {}, {}, defaultdict(set)
+    current, info, saved, names, sizes = {}, {}, {}, defaultdict(set), defaultdict(set)
     sql = "FROM files WHERE client='codex'"
     with readonly(cache) as db:
         for path, stem, size, mtime, algo, present, raw in db.execute(
@@ -159,6 +169,7 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
             r = current[path] = json.loads(raw)
             r["_cache"] = dict(algo=algo, present=bool(present))
             info[path] = size, mtime
+            sizes[stem].add(size)
             if r.get("meta", {}).get("session_id"):
                 names[r["meta"]["session_id"]].add(stem)
     live = {p: r for p, r in current.items() if r["_cache"]["algo"] >= x.CODEX_HISTORY_VERSION}
@@ -174,7 +185,8 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
     for path, r in x.reconcile_codex_results(live).values():
         for entry in entries(r):
             add(report["live_alone"], *entry)
-    check_parts(report["published"], report["old"], report["live_alone"])
+    errors["months whose old and live parts do not add up"] = check_parts(
+        report["published"], report["old"], report["live_alone"])
 
     with readonly(september) as db:
         for path, stem, size, mtime in db.execute(
@@ -184,7 +196,7 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
     wanted = old.keys() | saved.keys()
     scans = scan_archives(current, info, live, may_open, workers, say, archives, stats)
     joint = live.copy()
-    kinds, tails, errors = {}, {}, Counter()
+    kinds, tails = {}, {}
     live_ids = {r.get("meta", {}).get("session_id") for r in live.values()} - {None}
     known = {r["meta"]["session_id"] for r in live.values() if r.get("token_stream")} - {None}
     with readonly(september) as db:
@@ -212,7 +224,7 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
                     if length > size or modified > mtime:
                         last = x._utc_day(stream[-1][0])
                         tails[stem] = [e for e in entries(prior) if e[0] > last]
-                    elif length != size:
+                    elif size not in sizes[stem]:  # copies of one session can differ in size
                         errors["September size mismatch"] += 1
                 result = {"meta": snapshot.get("meta", {}), "token_stream": stream}
                 errors["September thread also live"] += result["meta"].get("session_id") in live_ids
@@ -229,8 +241,7 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
             kinds[stem] = kind
             joint[path] = result
     del current, scans
-    errors["threads with two names"] = sum(len(v) > 1 for v in names.values())
-    refuse(errors)
+    errors["threads with two names"] = sum(len(v) > 1 and not v.isdisjoint(wanted) for v in names.values())
     for path, r in joint.items():
         stem = Path(path).stem
         if kinds.get(stem) == "september":
@@ -282,14 +293,15 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
         sessions.append(dict(stem=stem, thread=thread, days=days, tokens=sum(days.values()),
                              cost=cost, reasons=reasons, **{"class": kind}))
     seen = Counter(s["stem"] for s in sessions)
-    refuse({"sessions whose parts do not add up": inconsistent,
-            "two classes": sum(n > 1 for n in seen.values()), "no class": len(wanted - seen.keys())})
+    errors.update({"sessions whose parts do not add up": inconsistent,
+                   "two classes": sum(n > 1 for n in seen.values()), "no class": len(wanted - seen.keys())})
     for (day, model, group, long), v in rows.items():
         if (group not in ("human", "automated") or not re.fullmatch(r"[a-zA-Z0-9_.-]+", model)
                 or x._UUID.search(model) or model in names or model in wanted or x._utc_day(day) != day):
             raise ValueError("unsafe public fields")
         add(report["file"], day, model, v, x.LONG_CONTEXT_INPUT_THRESHOLD + 1 if long else None)
-    check_parts(report["file"], *classes.values())
+    errors["months of the file whose classes do not add up"] = check_parts(report["file"], *classes.values())
+    refused = report["refused"] = {k: n for k, n in errors.items() if n}
     stamp = dict(date=date.today().isoformat(), september_sha256=digest(september),
                  commit=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=x.TRACKER_DIR, text=True).strip(),
                  sessions={k: list(kinds.values()).count(k) for k in CLASSES},
@@ -300,9 +312,12 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
     out.mkdir(parents=True, exist_ok=True)
     private(out / "sessions.json", sessions)
     private(out / "settled.json", [totals])
-    (out / "report.json").write_text(json.dumps(report, indent=2))
-    (out / "codex_history.json").write_text(json.dumps(history, separators=(",", ":")))
+    (out / "report.json").write_text(json.dumps({**report, "stamp": stamp}, indent=2))
     say(stamp["sessions"])
+    if refused:
+        (out / "codex_history.json").unlink(missing_ok=True)
+        raise ValueError(", ".join(f"{k}: {n}" for k, n in refused.items()))
+    (out / "codex_history.json").write_text(json.dumps(history, separators=(",", ":")))
 
 
 if __name__ == "__main__":
