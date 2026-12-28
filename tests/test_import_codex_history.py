@@ -233,3 +233,18 @@ def _in_process(scan_fn, paths, workers):
     """Stands in for the scan processes, which don't know this test's changes."""
     for path in paths:
         yield path, scan_fn(path)
+
+
+@pytest.mark.parametrize("other", ["then/one.jsonl", "moved/one.jsonl.zst", "moved/alias.jsonl"])
+def test_smaller_later_scan_protects_every_copy(tmp_path, other, capsys):
+    later = {"daily": {"2026-10-02": {MODEL: [900, 0, 0, 0, 1]}},
+             "meta": {"session_id": "one"}}
+    source = cache(tmp_path / "v3", {"then/one.jsonl": SAVED})
+    target = cache(tmp_path / "now", {"then/one.jsonl": LOST, other: (0, 2, later)})
+    with closing(sqlite3.connect(target)) as con, con:
+        con.execute("UPDATE files SET size=5")
+        con.commit()
+        before = con.execute("SELECT * FROM files").fetchall()
+        assert import_history(source, target) == 0
+        assert con.execute("SELECT * FROM files").fetchall() == before
+        assert "later usage 1" in capsys.readouterr().out

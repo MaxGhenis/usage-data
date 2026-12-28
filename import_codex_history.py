@@ -11,6 +11,7 @@ parents discovered after the import.
 import argparse
 import json
 import sqlite3
+from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
 
@@ -70,9 +71,35 @@ def import_history(source, target):
 def import_rows(src, dst):
     """import_history() on open databases, without the commit."""
     before = dst.total_changes
+    # Group by both file name (even the oldest scans have one) and thread
+    # id. A compacted file can be much smaller even after further requests.
+    latest, largest = defaultdict(str), defaultdict(int)
+    for stem, size, raw in dst.execute("SELECT stem, size, result FROM files WHERE client='codex'"):
+        result = json.loads(raw)
+        day = max(result.get("daily", {}), default="")
+        if not day and result.get("token_stream"):
+            day = extract._utc_day(result["token_stream"][-1][0])
+        for key in {stem, (result.get("meta") or {}).get("session_id") or stem}:
+            latest[key] = max(latest[key], day)
+            largest[key] = max(largest[key], size)
+
+    later, larger = set(), set()
+
+    def eligible(stem, size, result):
+        stream = result.get("token_stream")
+        if not stream:
+            return False
+        thread = result["meta"].get("session_id") or stem
+        newer = max(latest[stem], latest[thread]) > extract._utc_day(stream[-1][0])
+        bigger = max(largest[stem], largest[thread]) > size
+        if newer:
+            later.add(thread)
+        if bigger:
+            larger.add(thread)
+        return not (newer or bigger)
+
     candidates = dst.execute("""
-        SELECT path, stem,
-               (SELECT MAX(size) FROM files WHERE client='codex' AND stem=old.stem)
+        SELECT path, stem
         FROM files AS old
         WHERE client='codex' AND present=0 AND algo<5
           AND NOT EXISTS (
@@ -81,7 +108,7 @@ def import_rows(src, dst):
               AND (newer.present=1 OR newer.algo>=5)
           )
     """).fetchall()
-    for path, stem, longest in candidates:
+    for path, stem in candidates:
         # A move between homes changes the path. Only use a different
         # path when the stem identifies a single saved stream.
         rows = src.execute("""
@@ -91,10 +118,8 @@ def import_rows(src, dst):
         """, (stem, path)).fetchall()
         if not rows or (len(rows) > 1 and rows[0][0] != path):
             continue
-        if rows[0][2] < longest:
-            continue  # the session went on after the September scan
         result = json.loads(rows[0][1])
-        if not result.get("token_stream"):
+        if not eligible(stem, rows[0][2], result):
             continue
         converted = convert_v3(stem, result)
         # Force a fresh scan if the original ever returns. v3 didn't
@@ -107,12 +132,15 @@ def import_rows(src, dst):
     lost = [row for row in src.execute(
         "SELECT path, stem FROM files WHERE client='codex' AND algo=3") if row[1] not in known]
     for path, stem in lost:
-        mtime, result = src.execute("SELECT mtime, result FROM files WHERE path=?", (path,)).fetchone()
+        mtime, size, result = src.execute(
+            "SELECT mtime, size, result FROM files WHERE path=?", (path,)).fetchone()
         result = json.loads(result)
-        if result.get("token_stream"):
+        if eligible(stem, size, result):
             dst.execute("INSERT INTO files (path, stem, client, size, mtime, present, result, algo) "
                         "VALUES (?, ?, 'codex', -1, ?, 0, ?, 5)",
                         (path, stem, mtime, json.dumps(convert_v3(stem, result), separators=(",", ":"))))
+    print(f"Sessions kept for later usage {len(later)}, for larger size {len(larger)}, "
+          f"for both {len(later & larger)}")
     return dst.total_changes - before
 
 
