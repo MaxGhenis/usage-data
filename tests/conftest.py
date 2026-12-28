@@ -14,6 +14,8 @@ import access
 def rules(tmp_path_factory, monkeypatch):
     """The rules file in force: write_text() on it to change the rules."""
     path = tmp_path_factory.mktemp("rules") / "local_rules.py"
+    # A checkout may already carry the public history of the publishing machine.
+    monkeypatch.setattr("extract.CODEX_HISTORY", path.with_name("codex_history.json"))
     path.write_text("def closed(paths):\n    return set()\n")
     monkeypatch.setattr(access, "RULES", path)
     return path

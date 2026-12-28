@@ -255,10 +255,22 @@ def test_cross_source_requests(parent_place, child_place, first, second, copied,
                 saved[path] = (3, v3(records))
             if place in ("archive", "both"):
                 archive(path, records)
-        with patch.object(tool.subprocess, "check_output", return_value="a" * 40):
+        reconcile = extract.reconcile_codex_results
+        ledger_seen = {}
+
+        def record(results, **kwargs):
+            rows = reconcile(results, **kwargs)
+            if kwargs.get("audit"):
+                for stem, (_, r) in rows.items():
+                    ledger_seen[stem] = [(ts[:10], v, size) for ts, _, v, size in r["events"]]
+            return rows
+
+        with patch.object(tool.subprocess, "check_output", return_value="a" * 40), \
+                patch.object(extract, "reconcile_codex_results", record):
             public, report, sessions = run(root, old, saved)
         for day, requests, name, place in ((DAY, first, "parent", parent_place),
                                            (LATER, second, "fork", child_place)):
+            assert ledger_seen[name] == [(day, [a - b, 0, 0, b, c], a) for a, b, c in requests]
             expected = sum(v[0] + v[2] for v in requests)
             price = sum(extract.cost_usd(MODEL, extract._codex_vector(v), day, v[0]) for v in requests)
             category = "live_with_history" if place == "live" else "file"
@@ -266,3 +278,117 @@ def test_cross_source_requests(parent_place, child_place, first, second, copied,
             if place != "live":
                 assert sessions[name]["days"] == {day: expected}
                 assert sessions[name]["class"] == ("archive" if place == "both" else place)
+
+
+@pytest.fixture
+def refresh(tmp_path, monkeypatch):
+    monkeypatch.setattr(extract, "CODEX_HISTORY", tmp_path / "codex_history.json")
+    monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "now")
+    monkeypatch.setattr(extract, "SEED_PATH", tmp_path / "none")
+    monkeypatch.setattr(extract, "load_origin_map", lambda con: ORIGINS)
+    monkeypatch.setattr(extract, "_scan_files", lambda fn, files, workers: ((p, fn(p)) for p in files))
+
+    def read(*files):
+        paths = list(map(str, files))
+        return extract._extract_daily({"codex": paths, "claude": []}, set(paths), 1)
+    return read
+
+
+def test_new_page_by_day_group_model_and_request_tier(tmp_path, refresh, monkeypatch):
+    # Together the short prompts also exceed the threshold.
+    requests = [[272000, 100000, 9], [200000, 50000, 8], [272001, 100000, 7]]
+    saved = v3([metadata("parent"), context(), *counters(requests, DAY)[0]])
+    other = "gpt-5.4"
+    existing = {"daily": {DAY: {MODEL: [11, 0, 0, 3, 7]}, LATER: {other: [10, 0, 0, 0, 0]}}}
+    old = {"parent.jsonl": (2, OLD), "lost.jsonl": (1, existing),
+           "live.jsonl": (5, existing)}
+    save(tmp_path / "now", old)
+    before = refresh()
+    assert before[DAY]["human"]["codex"][MODEL] == OLD["daily"][DAY][MODEL]
+    assert before[LATER]["automated"]["codex"][other][0] == 20
+    public, _, _ = run(tmp_path, old, {"parent.jsonl": (3, saved)})
+    assert [r[3] for r in public["rows"] if r[2] == "human"] == [False, True]
+    monkeypatch.setattr(extract, "CODEX_SCAN_ALGO", 6)
+    monkeypatch.setitem(extract.PRICING[MODEL], "input", 80.0)
+    after = refresh()
+    expected = extract.DailyUsage()
+    for day, models in existing["daily"].items():
+        for model, vector in models.items():
+            expected[day]["automated"]["codex"][model] = [2 * v for v in vector]
+    expected[DAY]["human"]["codex"][MODEL] = [494001, 0, 0, 250000, 24]
+    assert after == expected
+    assert after.codex_costs[DAY]["human"][MODEL] == pytest.approx(sum(
+        extract.cost_usd(MODEL, extract._codex_vector(v), DAY, v[0]) for v in requests))
+    output = build_usage.build(after, {}, {}, {})
+    assert set(output["accounting"]["codex"]) == set(before.accounting["codex"])
+    assert output["accounting"]["codex"]["unresolvedTokens"] == 31
+    assert not any(s in json.dumps(output) for s in ('"parent"', "lost.jsonl", str(tmp_path)))
+    extract.CODEX_HISTORY.unlink()
+    (tmp_path / "settled.json").write_text("ignored")
+    assert refresh() == before
+
+
+def test_missing_or_unreadable_history_stops_refresh(tmp_path, refresh):
+    run(tmp_path, {}, {"parent.jsonl": (3, fixture("parent"))})
+    local = tmp_path / "settled.json"
+    local.unlink()
+    with pytest.raises(FileNotFoundError):
+        refresh()
+    local.write_text("{}")
+    with pytest.raises(ValueError):
+        refresh()
+    extract.CODEX_HISTORY.write_text("partial")
+    with pytest.raises(json.JSONDecodeError):
+        refresh()
+
+
+@pytest.mark.parametrize("change", ["unchanged", "shorter", "restamped", "continued", "tail", "reset"])
+def test_settled_session_returns(tmp_path, refresh, change):
+    path = tmp_path / "parent.jsonl"
+    records, base = counters([[10, 2, 1], [20, 4, 2]], DAY)
+    header = [metadata("parent"), context()]
+    run(tmp_path, {path: (2, OLD)}, {path: (3, v3(header + records))})
+    if change == "shorter":
+        records.pop()
+    if change == "restamped":
+        records = [{**r, "timestamp": LATER + "T06:10:00Z"} for r in records]
+    if change == "tail":
+        records.clear()
+    if change == "reset":
+        records += [token([0, 0, 0], [0, 0, 0])]
+        base = [0, 0, 0]
+    if change in ("continued", "tail", "reset"):
+        records += counters([[30, 6, 3]], LATER, base)[0]
+    scan(path, header + records)
+    daily = refresh(path)
+    assert daily[DAY]["human"]["codex"][MODEL] == [24, 0, 0, 6, 3]
+    if change in ("continued", "tail"):
+        assert daily[LATER]["human"]["codex"][MODEL] == [24, 0, 0, 6, 3]
+    else:
+        assert LATER not in daily
+    assert daily.accounting["codex"]["unresolvedFiles"] == (change == "reset")
+    if change == "reset":
+        assert daily.accounting["codex"]["unresolvedTokens"] == 66
+    # Cached after it rotates away, the same cutoff applies.
+    path.unlink()
+    assert refresh() == daily
+
+
+def test_shortened_return_can_hide_an_old_reset(tmp_path, refresh):
+    path = tmp_path / "parent.jsonl"
+    first = [metadata("parent"), context(), token([70, 0, 4], [70, 0, 4])]
+    saved = first + [token([0, 0, 0], [0, 0, 0]), token([5, 0, 1], [5, 0, 1])]
+    run(tmp_path, {path: (2, OLD)}, {path: (3, v3(saved))})
+    scan(path, first)
+    result = refresh(path)
+    assert result[DAY]["human"]["codex"][MODEL] == [75, 0, 0, 0, 5]
+    assert result.accounting["codex"]["unresolvedTokens"] == 74
+
+
+def test_uncertain_amounts_and_dollars_split_across_both_sides(tmp_path):
+    records = [metadata("fork", "missing"), context(), token([100, 0, 10], [10, 0, 1])]
+    public, report, _ = run(tmp_path, {}, {"fork.jsonl": (3, v3(records))})
+    assert public["stamp"]["unresolved"] == {"counted": 11, "left_out": 99}
+    for key, n in (("counted", 1), ("left_out", 9)):
+        assert report["unresolved"][key][DAY[:7]] == {
+            "tokens": n * 11, "cost": extract.cost_usd(MODEL, [10 * n, 0, 0, 0, n], DAY)}

@@ -856,6 +856,16 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
     meta = result.get("meta", {})
     continues = meta.get("continues")
     created = _epoch_second(meta.get("created_at"))
+    # The history file already paid for the prefix, even if a conversion
+    # changed every timestamp or omitted the exact last settled counter.
+    floor = result.get("_settled")
+    returned_reset = "_settled" in result and (floor is None or any(e[4] for e in stream))
+    if returned_reset:
+        floor = None
+    if floor and any(floor):
+        first = next((i for i, e in enumerate(stream)
+                      if any(t > b for t, b in zip(e[2], floor))), len(stream))
+        repeated = max(repeated, first)
     places = [event[5] for event in stream]
     own_from = places.index(OWN) if OWN in places else len(places)
     copied = places.count(COPIED) if continues else 0
@@ -888,8 +898,8 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
     left_out = own_from if (
         not settled and not parent_known and meta.get("begins_with_copy")) else 0
 
-    baseline = [0, 0, 0]
-    known_baseline = not continues  # a thread that continues nothing starts at zero
+    baseline = floor or [0, 0, 0]
+    known_baseline = bool(floor) or not continues  # a thread that continues nothing starts at zero
     daily = defaultdict(lambda: defaultdict(lambda: [0] * N_FIELDS))
     native = []
     reasons = set()
@@ -998,6 +1008,12 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
             if sum(observed):
                 audit(result, "left_out", ts, model, observed, size)
         baseline = [max(a, b) for a, b in zip(baseline, total)]
+    if returned_reset:
+        # A single last total cannot locate a counter across reset epochs.
+        unresolved = sum(sum(v) for _, _, v, _ in native)
+        reasons.add("settled_counter_reset")
+        daily.clear()
+        native.clear()
     if meta.get("unreadable"):
         reasons.add("unreadable_counter")
     return {
@@ -1644,6 +1660,49 @@ def aggregate_codex(results, daily, origin_map):
     return reconciled
 
 
+def _add_codex_history(results, daily):
+    """Add the public vectors and mark any returning files before reconciliation."""
+    try:
+        history = json.loads(CODEX_HISTORY.read_text())
+    except FileNotFoundError:
+        return results
+    stamp = history["stamp"]
+    settled = json.loads(CACHE_DB.with_name("settled.json").read_text())
+    if (not isinstance(settled, dict) or len(settled) != sum(stamp["sessions"].values())
+            or any(v is not None and (not isinstance(v, list) or len(v) != 3
+                                      or any(type(n) is not int or n < 0 for n in v))
+                   for v in settled.values())):
+        raise ValueError("settled.json does not cover Codex history")
+    accounting = daily.accounting["codex"]
+    accounting["unresolvedFiles"] += stamp["unresolved_files"]
+    accounting["unresolvedTokens"] += sum(stamp["unresolved"].values())
+    accounting["legacyCacheOnlyTokens"] += stamp["legacy"]
+    tokens = 0
+    for day, model, group, long, vector in history["rows"]:
+        if (len(vector) != N_FIELDS or not isinstance(long, bool) or _utc_day(day) != day
+                or not isinstance(model, str) or group not in ("human", "automated")
+                or any(type(n) is not int or n < 0 for n in vector)):
+            raise ValueError("invalid Codex history row")
+        tokens += sum(vector)
+        bucket = daily[day][group]["codex"][model]
+        for i, n in enumerate(vector):
+            bucket[i] += n
+        size = LONG_CONTEXT_INPUT_THRESHOLD + 1 if long else None
+        daily.codex_costs[day][group][model] += cost_usd(model, vector, day, size)
+    if tokens != sum(sum(months.values()) for months in stamp["tokens"].values()):
+        raise ValueError("incomplete Codex history")
+    live = {}
+    for path, result in results.items():
+        if result["_cache"]["algo"] >= CODEX_HISTORY_VERSION:
+            thread = result.get("meta", {}).get("session_id") or Path(path).stem
+            if thread not in settled:
+                thread = Path(path).stem
+            if thread in settled:
+                result = dict(result, _settled=settled[thread])
+            live[path] = result
+    return live
+
+
 def session_files():
     """{client: paths} of every session file that holds usage."""
     return {"codex": _list_files(CODEX_ROOTS), "claude": _list_files([CLAUDE_ROOT])}
@@ -1665,7 +1724,7 @@ def _extract_daily(files, may_open, workers):
         con, "codex", files["codex"], scan_codex_file, workers,
         algo=CODEX_SCAN_ALGO, may_open=may_open, closed=closed["codex"],
     )
-    aggregate_codex(codex_results, daily, origin_map)
+    aggregate_codex(_add_codex_history(codex_results, daily), daily, origin_map)
     claude_results = _scan_with_cache(
         con, "claudecode", files["claude"], scan_claude_file, workers,
         algo=CLAUDE_SCAN_ALGO, may_open=may_open, closed=closed["claude"],
