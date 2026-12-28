@@ -875,8 +875,7 @@ def _codex_parent_run(stream, parents, meta):
         for start in totals.get(tuple(first[2]), []):
             n = 0
             for mine, theirs in zip(stream, history[start:start + len(stream)]):
-                if (mine[5] == OWN or not _same_counter(mine, theirs)
-                        or _written_after(theirs, created)):
+                if not _same_counter(mine, theirs) or _written_after(theirs, created):
                     break
                 n += 1
             if n:
@@ -909,13 +908,19 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
     continues = meta.get("continues")
     created = _epoch_second(meta.get("created_at"))
     places = [event[5] for event in stream]
-    own_from = places.index(OWN) if OWN in places else len(places)
     copied = places.count(COPIED) if continues else 0
     parent_known = any(parent["meta"].get("session_id") == meta.get("parent_id")
                        for parent in parents)
+    # A copied start can pass v3's whole-second clock test. Let the parent's
+    # counters settle the prefix, even past that start. Keep the original
+    # flags in the cache in case the parent is missing on another scan.
+    imported = meta.get("imported_v3") and meta.get("parent_ids")
+    if imported and parent_known:
+        places = [OPEN] * len(stream)
+    own_from = places.index(OWN) if OWN in places else len(places)
     run, settled = 0, True
     if continues and max(copied, repeated) < own_from:
-        run, settled = _codex_parent_run(stream, parents, meta)
+        run, settled = _codex_parent_run(stream[:own_from], parents, meta)
         settled = settled and run >= copied
     inherited = max(copied, run, repeated)
 
@@ -939,6 +944,14 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
     # stays out too: counting it could repeat that history for every child.
     left_out = own_from if (
         not settled and not parent_known and meta.get("begins_with_copy")) else 0
+    if imported and not parent_known and created is not None:
+        # Preserved timestamps can prove a copy. A tie is unresolved. Later
+        # native counters still count even when the file began with a copy.
+        while left_out < len(stream):
+            written = _epoch_second(stream[left_out][0])
+            if written is None or written > created:
+                break
+            left_out += 1
 
     baseline = [0, 0, 0]
     known_baseline = not continues  # a thread that continues nothing starts at zero

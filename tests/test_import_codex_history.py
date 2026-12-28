@@ -248,3 +248,40 @@ def test_smaller_later_scan_protects_every_copy(tmp_path, other, capsys):
         assert import_history(source, target) == 0
         assert con.execute("SELECT * FROM files").fetchall() == before
         assert "later usage 1" in capsys.readouterr().out
+
+
+@settings(max_examples=24, deadline=None)
+@example(same_second=True, prefix=[], requests=[[100, 40, 10]])
+@example(same_second=False, prefix=[[40, 10, 1]], requests=[[100, 40, 10]])
+@given(same_second=st.booleans(), prefix=st.one_of(st.just([]), usages), requests=usages)
+def test_v3_native_copy_and_equal_requests_count_once(same_second, prefix, requests):
+    # The copied start fools v3 with either the original clock or a new stamp
+    # in the same second. The parent also makes identical requests *after* the fork.
+    created = f"{CHILD}T00:00:00Z"
+    started = created if same_second else f"{PARENT}T02:00:00Z"
+    header = metadata("parent")
+    before, base = counters(prefix, PARENT)
+    copied, base = counters(requests, PARENT, base)
+    later, _ = counters(requests, CHILD, base)
+    copied = [{**r, "timestamp": started} for r in copied]
+    parent = [header, context(), *before, task(started), *copied, *later]
+    child = [metadata("child", "parent", ts=created), header, context(), *before,
+             task(started), *copied, task(f"{CHILD}T01:00:00Z"), *later]
+    expected = [extract._codex_vector(u) for u in requests]
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        source = cache(root / "v3", {"child.jsonl": (0, 3, v3_scan(child))})
+        target = cache(root / "now", {})
+        import_history(source, target)
+        # Without the parent the native boundary is the only remaining clue.
+        daily, counted = usage_in(target)
+        kept = [v for _, _, v, _ in counted["child"][1]["events"]]
+        assert kept == expected
+        assert daily.accounting["codex"]["unresolvedTokens"] > 0
+        # The parent can turn up later, without reimporting the child.
+        cache(source, {"parent.jsonl": (0, 3, v3_scan(parent))})
+        import_history(source, target)
+        _, counted = usage_in(target)
+        assert [v for _, _, v, _ in counted["child"][1]["events"]] == expected
+        assert [v for _, _, v, _ in counted["parent"][1]["events"]] == [
+            extract._codex_vector(u) for u in prefix + requests * 2]
