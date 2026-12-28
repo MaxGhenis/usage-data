@@ -1,0 +1,305 @@
+"""Settle pre-v5 Codex usage once. Only codex_history.json goes on the page."""
+import argparse
+import hashlib
+import json
+import re
+import sqlite3
+import subprocess
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import date
+from itertools import chain
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+import extract as x
+
+CLASSES = ("archive", "september", "empty", "kept")
+
+
+def readonly(path):
+    return closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True))
+
+
+def digest(path):
+    sha = hashlib.sha256()
+    with open(path, "rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            sha.update(block)
+    return sha.hexdigest()
+
+
+def decode(path, scan):
+    """Discard even a valid prefix if the decoder ultimately fails."""
+    try:
+        with open(path, "rb") as source, subprocess.Popen(
+                ["zstd", "-dcq"], stdin=source, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL) as decoder:
+            if scan:
+                lines = (line.decode("utf-8", "replace") for line in decoder.stdout)
+                result = x.scan_codex_file(path[:-4], lines)
+                if result:
+                    result.pop("events", None)
+            else:
+                result = sum(map(len, iter(lambda: decoder.stdout.read(1024 * 1024), b"")))
+            if not decoder.wait():
+                return result
+    except OSError:
+        return None
+
+
+def convert_v3(stem, saved, known):
+    """Re-use the counters in place. v3 saved no ordinals or turn ids."""
+    meta, stream = saved["meta"], saved["token_stream"]
+    thread, parent = meta.get("session_id"), meta.get("ccusage_parent_id")
+    parents = meta.get("parent_ids", [])
+    copied = bool(stream and stream[0][5])
+    previous = created = x._epoch_second(meta.get("created_at"))
+    # A copied turn could pass v3's whole-second test. Let the parent
+    # settle the prefix until a distinctly later native turn. That turn
+    # can have exactly the same usage as the parent's next request.
+    compare = parent in known
+    for event in stream:
+        written, native = x._epoch_second(event[0]), event[6]
+        if native and None not in (created, previous, written) and written > created:
+            if written - previous > 1:
+                compare = False
+        elif parents and native and written is not None and created is not None:
+            copied, native = True, False
+        event[5:] = [x.OWN if native and not compare else x.OPEN, None]
+        previous = written
+    meta.update(parent_id=parent, continues=bool(parents), begins_with_copy=copied,
+                identified=bool(thread) and (thread in stem or (
+                    meta.get("ccusage_session_id") == thread and not x._UUID.search(stem))))
+    return {"meta": meta, "token_stream": stream}
+
+
+def entries(result):
+    if "events" in result and not x._from_older_scan(result):
+        for ts, model, vector, size in result["events"]:
+            yield x._utc_day(ts), model, vector, size
+    else:
+        for day, models in result.get("daily", {}).items():
+            for model, vector in models.items():
+                yield day, model, vector, None
+
+
+def add(table, day, model, vector, size):
+    row = table.setdefault(day[:7], {"tokens": 0, "cost": 0.0})
+    row["tokens"] += sum(vector)
+    cost = x.cost_usd(model, vector, day, size)
+    row["cost"] += cost
+    return cost
+
+
+def check_parts(whole, *parts):
+    bad = 0
+    for month in set(whole).union(*parts):
+        tokens, cost = (sum(part.get(month, {}).get(k, 0) for part in parts)
+                        for k in ("tokens", "cost"))
+        row = whole.get(month, {})
+        bad += tokens != row.get("tokens", 0) or abs(cost - row.get("cost", 0)) > 0.0001
+    refuse({"months whose parts do not add up": bad})
+
+
+def refuse(errors):
+    if any(errors.values()):
+        raise ValueError(", ".join(f"{k}: {n}" for k, n in errors.items() if n))
+
+
+def private(path, records):
+    with NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
+        for record in records:
+            print(json.dumps(record), file=f)
+    Path(f.name).replace(path)
+
+
+def settle(cache, september, out, may_open, origins, workers=4, say=print):
+    refuse({"empty origin map": int(not origins)})
+    out = Path(out)
+    report = {key: {} for key in ("published", "old", "file", "live_with_history", "live_alone")}
+    classes = report["classes"] = {k: {} for k in CLASSES}
+    unresolved = report["unresolved"] = {"counted": {}, "left_out": {}}
+    archives = report["archives"] = {k: {"files": 0, "months": {}} for k in ("closed", "failed")}
+    stats = report["comparison"] = dict(both=0, agree=0, live_decoded=0, different_size=0)
+    current, info, saved, names = {}, {}, {}, defaultdict(set)
+    sql = "SELECT path, stem, size, mtime, algo, present{} FROM files WHERE client='codex'"
+    with readonly(cache) as db:
+        for path, stem, size, mtime, algo, present, raw in db.execute(
+                sql.format(", result")):
+            r = current[path] = json.loads(raw)
+            r["_cache"] = dict(algo=algo, present=bool(present))
+            info[path] = size, mtime
+            if r.get("meta", {}).get("session_id"):
+                names[r["meta"]["session_id"]].add(stem)
+    live = {p: r for p, r in current.items() if r["_cache"]["algo"] >= x.CODEX_HISTORY_VERSION}
+    live_names = {Path(p).stem for p in live}
+    old = {Path(p).stem: p for p in current if Path(p).stem not in live_names}
+    for path, r in x.reconcile_codex_results(current).values():
+        for entry in entries(r):
+            add(report["published"], *entry)
+            if path not in live:
+                add(report["old"], *entry)
+                if Path(path).stem not in live_names:
+                    old[Path(path).stem] = path
+    for path, r in x.reconcile_codex_results(live).values():
+        for entry in entries(r):
+            add(report["live_alone"], *entry)
+    check_parts(report["published"], report["old"], report["live_alone"])
+
+    with readonly(september) as db:
+        for path, stem, size, mtime, _, _ in db.execute(sql.format("") + " AND algo=3 ORDER BY size, mtime, path"):
+            if stem not in live_names:
+                saved[stem] = path, size, mtime  # longest of duplicate paths
+    wanted = old.keys() | saved.keys()
+    paths = [p + ".zst" for p in current if Path(p + ".zst").is_file()]
+    allowed = set(may_open(paths) if callable(may_open) else may_open)
+    scans = {}
+
+    def read(path):
+        if path in allowed:
+            return decode(path, path[:-4] not in live)
+
+    say(f"Checking {len(paths)} archives")
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for archive, result in zip(paths, pool.map(read, paths)):
+            path = archive[:-4]
+            if result is None:
+                failure = archives["failed" if archive in allowed else "closed"]
+                failure["files"] += 1
+                for entry in entries(current[path]):
+                    add(failure["months"], *entry)
+            elif path in live:
+                stats["live_decoded"] += 1
+                stats["different_size"] += result != info[path][0]
+            elif Path(path).stem in wanted:
+                scans[Path(path).stem] = result
+
+    joint = live.copy()
+    kinds, tails, errors = {}, {}, Counter()
+    live_ids = {r.get("meta", {}).get("session_id") for r in live.values()} - {None}
+    known = set(live_ids)
+    with readonly(september) as db:
+        for stem in sorted(wanted):
+            path = old.get(stem) or saved[stem][0]
+            prior = current.get(path, {})
+            result, stream = scans.pop(stem, None), []
+            if stem in saved:
+                source, size, mtime = saved[stem]
+                raw, = db.execute("SELECT result FROM files WHERE path=?", (source,)).fetchone()
+                snapshot = json.loads(raw)
+                stream = snapshot.get("token_stream", [])
+            if result:
+                kind = "archive"
+                if stream:
+                    stats["both"] += 1
+                    stats["agree"] += bool(result["token_stream"] and result["token_stream"][-1][2] == stream[-1][2])
+            elif stream or stem not in old:
+                kind = "september"
+                if stem in old:
+                    length, modified = info[path]
+                    if length > size or modified > mtime:
+                        last = x._utc_day(stream[-1][0])
+                        tails[stem] = [e for e in entries(prior) if e[0] > last]
+                    elif length != size:
+                        errors["September size mismatch"] += 1
+                result = {"meta": snapshot["meta"], "token_stream": stream}
+                errors["September thread also live"] += result["meta"].get("session_id") in live_ids
+            else:
+                kind = "kept" if any(sum(e[2]) for e in entries(prior)) else "empty"
+                result = {"daily": prior.get("daily", {}), "meta": prior.get("meta", {})}
+            # Even an empty old row must survive the reconciler's file selection.
+            match = x._UUID.search(stem)
+            thread = result["meta"].get("session_id") or (match.group() if match else stem)
+            result["meta"]["session_id"] = thread
+            names[thread].add(stem)
+            if result.get("token_stream"):
+                known.add(thread)
+            kinds[stem] = kind
+            joint[path] = result
+    errors["threads with two names"] = sum(len(v) > 1 for v in names.values())
+    refuse(errors)
+    for path, r in joint.items():
+        stem = Path(path).stem
+        if kinds.get(stem) == "september":
+            joint[path] = convert_v3(stem, r, known)
+
+    def audit(result, side, ts, model, vector, size):
+        if "_cache" not in result:
+            add(unresolved[side], x._utc_day(ts), model, vector, size)
+
+    say(f"Reconciling {len(wanted)} old sessions with {len(live)} live rows")
+    totals, sessions, rows = {}, [], defaultdict(lambda: [0] * x.N_FIELDS)
+    uncertain = legacy = inconsistent = 0
+    for path, r in x.reconcile_codex_results(joint, audit=audit).values():
+        if path in live:
+            for entry in entries(r):
+                add(report["live_with_history"], *entry)
+            continue
+        stem = Path(path).stem
+        kind, meta = kinds[stem], r["meta"]
+        group = x._codex_origin(stem, meta, origins)
+        stream = r.get("token_stream", [])
+        thread = meta["session_id"]
+        reasons = r.get("accounting", {}).get("unresolvedReasons", [])
+        days, cost = Counter(), 0.0
+        total = list(stream[-1][2]) if stream else [0, 0, 0]
+        tail = tails.get(stem, [])
+        # Daily-only usage is unverified and priced at the ordinary rate.
+        if tail or kind == "kept":
+            reasons = reasons + ["unverified_old_days"]
+        later_days = {e[0] for e in tail}
+        for day, model, v, size in chain(entries(r), tail):
+            if not stream or day in later_days:
+                legacy += sum(v)
+                add(unresolved["counted"], day, model, v, size)
+                total = [total[0] + v[0] + v[3], total[1] + v[3], total[2] + v[4]]
+            long = size is not None and size > x.LONG_CONTEXT_INPUT_THRESHOLD
+            vector = rows[day, model, group, long]
+            for i, n in enumerate(v):
+                vector[i] += n
+            days[day] += sum(v)
+            cost += add(classes[kind], day, model, v, size)
+        expected = {d: sum(sum(v) for v in models.values()) for d, models in r.get("daily", {}).items()}
+        for day, _, v, _ in tail:
+            expected[day] = expected.get(day, 0) + sum(v)
+        inconsistent += days != expected
+        totals[thread] = None if any(e[4] for e in stream) else total
+        uncertain += bool(reasons)
+        sessions.append(dict(stem=stem, thread=thread, days=days, tokens=sum(days.values()),
+                             cost=cost, reasons=reasons, **{"class": kind}))
+    seen = Counter(s["stem"] for s in sessions)
+    refuse({"sessions whose parts do not add up": inconsistent,
+            "two classes": sum(n > 1 for n in seen.values()), "no class": len(wanted - seen.keys())})
+    for (day, model, group, long), v in rows.items():
+        refuse({"unsafe public fields": int(group not in ("human", "automated") or
+                not re.fullmatch(r"[a-zA-Z0-9_.-]+", model) or x._UUID.search(model) is not None
+                or model in names or model in wanted or x._utc_day(day) != day)})
+        add(report["file"], day, model, v, x.LONG_CONTEXT_INPUT_THRESHOLD + 1 if long else None)
+    check_parts(report["file"], *classes.values())
+    stamp = dict(date=date.today().isoformat(), september_sha256=digest(september),
+                 commit=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=x.TRACKER_DIR, text=True).strip(),
+                 sessions={k: list(kinds.values()).count(k) for k in CLASSES},
+                 tokens={k: {m: row["tokens"] for m, row in t.items()} for k, t in classes.items()},
+                 unresolved={k: sum(row["tokens"] for row in t.values()) for k, t in unresolved.items()},
+                 unresolved_files=uncertain, legacy=legacy)
+    history = dict(stamp=stamp, rows=[[*key, v] for key, v in sorted(rows.items())])
+    out.mkdir(parents=True, exist_ok=True)
+    private(out / "sessions.json", sessions)
+    private(out / "settled.json", [totals])
+    (out / "report.json").write_text(json.dumps(report, indent=2))
+    (out / "codex_history.json").write_text(json.dumps(history, separators=(",", ":")))
+    say(stamp["sessions"])
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("cache", "september", "out"):
+        parser.add_argument(name, type=Path)
+    parser.add_argument("--workers", type=int, default=4)
+    args = parser.parse_args()
+    with readonly(args.cache) as con:
+        origins = {stem: "human" if origin in x.HUMAN_ORIGINS else "automated"
+                   for stem, origin in con.execute("SELECT stem, origin FROM origins")}
+    settle(args.cache, args.september, args.out, x.openable, origins, args.workers)

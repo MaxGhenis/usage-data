@@ -94,6 +94,7 @@ TRACKER_DIR = Path(__file__).resolve().parent
 CACHE_DB = TRACKER_DIR / "scan-cache.sqlite"
 LOGPILE_DB = HOME / "logpile" / "logpile.db"
 SEED_PATH = TRACKER_DIR / "claude_history_seed.json"
+CODEX_HISTORY = TRACKER_DIR / "codex_history.json"
 
 CODEX_ROOTS = [
     home_dir / sub
@@ -149,6 +150,7 @@ N_FIELDS = 5
 # that the backup lacks. Rows from version 2 hold daily totals only, so their
 # long requests can't be priced, and they give way only to a file of the same
 # name.
+CODEX_HISTORY_VERSION = 5  # the fixed boundary between settled and live cache rows
 CODEX_SCAN_ALGO = 5  # v3: counters kept, requests priced; v5: whose counter each one is
 CLAUDE_SCAN_ALGO = 2  # v2: fast-mode requests scanned as "<model>-fast"
 
