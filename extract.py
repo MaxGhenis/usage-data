@@ -959,23 +959,29 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
     copied = places.count(COPIED) if continues else 0
     parent_known = any(parent["meta"].get("session_id") == meta.get("parent_id")
                        for parent in parents)
+
+    def came_late(i):
+        before = _epoch_second(stream[i - 1][0]) if i else created
+        written = _epoch_second(stream[i][0])
+        return None not in (before, written) and written - before > 1
+
     # A copied start can pass v3's whole-second clock test. Let the parent's
     # counters settle the prefix, even past that start. Keep the original
     # flags in the cache in case the parent is missing on another scan.
     imported = meta.get("imported_v3") and meta.get("parent_ids")
     if imported and parent_known:
-        places = [OPEN] * len(stream)
+        for i, place in enumerate(places):
+            # A later native turn, separated from the copy, can make the
+            # very same request as the parent. Its counter is not a match.
+            if place == OWN and _written_after(stream[i], created) and came_late(i):
+                break
+            places[i] = OPEN
     own_from = places.index(OWN) if OWN in places else len(places)
     run, settled = 0, True
     if continues and max(copied, repeated) < own_from:
         run, settled = _codex_parent_run(stream[:own_from], parents, meta)
         settled = settled and run >= copied
     inherited = max(copied, run, repeated)
-
-    def came_late(i):
-        before = _epoch_second(stream[i - 1][0]) if i else created
-        written = _epoch_second(stream[i][0])
-        return None not in (before, written) and written - before > 1
 
     # A thread's own request can happen to equal the parent's. Where only the
     # match says that a counter was copied, it stays out but is reported if

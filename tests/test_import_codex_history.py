@@ -94,6 +94,8 @@ places = st.one_of(st.just({"row"}), st.sets(st.sampled_from(PLACES), min_size=1
 
 
 @settings(max_examples=50, deadline=None)
+@example([[2, 1, 1]], [[2, 1, 1]], 0, False, True, ({"copy", "row"}, {"row"}))
+@example([[2, 1, 1]], [[2, 1, 1]], 0, False, False, ({"row"}, {"row"}))
 @given(parent_usage=usages, child_usage=usages, copied=st.integers(0, 4), spawn=st.booleans(),
        scan_first=st.booleans(), where=st.tuples(places, places))
 def test_each_request_is_priced_once_wherever_its_session_is(
