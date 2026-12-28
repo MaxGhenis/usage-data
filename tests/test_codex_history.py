@@ -141,7 +141,7 @@ def test_classes_overlap_duplicates_privacy_and_failures(tmp_path, monkeypatch):
     assert sessions["both"]["class"] == "archive"
     assert sessions["broken"]["class"] == "kept"
     assert sessions["broken"]["reasons"] == ["unverified_old_days"]
-    assert report["comparison"] == dict(both=1, agree=1, archive_behind=0,
+    assert report["comparison"] == dict(both=1, agree=1, archive_behind=0, later_days_kept=0,
                                        live_decoded=1, different_size=1)
     for k in ("closed", "failed"):
         assert report["archives"][k]["files"] == 1
@@ -524,3 +524,59 @@ def test_an_interrupted_run_goes_on_where_it_was(tmp_path, monkeypatch):
     # A changed archive is read again.
     archive(tmp_path / "a.jsonl", [metadata("a"), context(), token([5000, 0, 1], [5000, 0, 1])])
     assert run(tmp_path, old, {}, allowed)[0]["stamp"]["tokens"]["archive"] == {"2026-07": 5304}
+
+
+RESET = token([0, 0, 0], [0, 0, 0], DAY + "T03:00:00Z")
+
+
+@pytest.mark.parametrize("saved_resets, packed_resets, kind", [(1, 0, "september"), (1, 1, "archive"), (0, 1, "archive")])
+def test_an_archive_that_lost_a_reset_gives_way_to_september(tmp_path, monkeypatch, saved_resets, packed_resets, kind):
+    # Each half counts from zero, and the second one alone reaches the higher total.
+    monkeypatch.setattr(tool, "decode", plain_decoder)
+    path, header = tmp_path / "sample.jsonl", [metadata("sample"), context()]
+    first, second = token([100, 0, 1], [100, 0, 1]), token([2000, 0, 2], [2000, 0, 2], DAY + "T04:00:00Z")
+    lines = lambda resets: header + ([first, RESET] if resets else []) + [second]
+    _, _, sessions = run(tmp_path, {path: (2, OLD)}, {path: (3, v3(lines(saved_resets)))},
+                         {archive(path, lines(packed_resets))})
+    assert sessions["sample"]["class"] == kind
+    assert sessions["sample"]["tokens"] == (2103 if saved_resets or packed_resets else 2002)
+
+
+def test_an_archive_that_ends_before_the_old_row_keeps_its_later_days(tmp_path, monkeypatch):
+    monkeypatch.setattr(tool, "decode", plain_decoder)
+    path, header = tmp_path / "sample.jsonl", [metadata("sample"), context()]
+    made, _ = counters([[100, 0, 1]], DAY)
+    prior = {"daily": {**OLD["daily"], LATER: {MODEL: [3, 0, 0, 2, 1]}}}
+    public, report, sessions = run(tmp_path, {path: (2, prior, 11, 2)}, {path: (3, v3(header + made))},
+                                   {archive(path, header + made)})
+    assert sessions["sample"]["days"] == {DAY: 101, LATER: 6}
+    assert public["stamp"]["unresolved"]["counted"] == 6 and report["comparison"]["later_days_kept"] == 1
+
+
+@pytest.mark.parametrize("spawn", [False, True])
+def test_a_returning_fork_without_its_header_is_known_by_its_name(tmp_path, refresh, spawn):
+    name = NAME[:-1] + "2"
+    created = DAY + "T05:00:00Z"
+    made, total = counters([[1000, 0, 1]], DAY)
+    parent = [metadata(NAME[-36:]), context(), *made]
+    child = [metadata(name[-36:], NAME[-36:], spawn, created), metadata(NAME[-36:]), context(),
+             *[{**line, "timestamp": created} for line in made], task(DAY + "T06:00:00Z"),
+             *counters([[2000, 0, 5]], DAY, total)[0]]
+    paths = [tmp_path / f"{n}.jsonl" for n in (NAME, name)]
+    run(tmp_path, {p: (2, OLD) for p in paths}, {p: (3, v3(lines)) for p, lines in zip(paths, (parent, child))})
+    settled = refresh()
+    assert sum(settled[DAY]["automated"]["codex"][MODEL]) == 1001 + 2005
+    scan(paths[1], child[1:])
+    assert refresh(paths[1])[DAY] == settled[DAY]
+
+
+def test_a_fork_settled_before_its_first_request_bills_only_its_own(tmp_path, refresh):
+    # Codex 0.145 on: a fork copies nothing, and its counter goes on from its parent's.
+    parent = [metadata("parent"), context(), token([1000, 0, 1], [1000, 0, 1])]
+    fork = [metadata("fork", "parent", ts=LATER + "T00:00:00Z"), context()]
+    paths = [tmp_path / "parent.jsonl", tmp_path / "fork.jsonl"]
+    run(tmp_path, {paths[0]: (2, OLD), paths[1]: (2, {})},
+        {paths[0]: (3, v3(parent)), paths[1]: (3, v3(fork))})
+    assert json.loads((tmp_path / "settled.json").read_text())["fork"] == [0, 0, 0]
+    scan(paths[1], fork + [task(LATER + "T01:00:00Z"), token([3000, 0, 6], [2000, 0, 5], LATER + "T01:01:00Z")])
+    assert sum(refresh(paths[1])[LATER]["automated"]["codex"][MODEL]) == 2005

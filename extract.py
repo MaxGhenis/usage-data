@@ -861,9 +861,9 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
     # changed every timestamp or omitted the exact last settled counter.
     floor = result.get("_settled")
     returned_reset = "_settled" in result and (floor is None or any(e[4] for e in stream))
-    if returned_reset:
-        floor = None
-    if floor and any(floor):
+    if returned_reset or not any(floor or ()):
+        floor = None  # nothing was billed yet, so the counter can still begin with its parent's
+    if floor:
         first = next((i for i, e in enumerate(stream)
                       if any(t > b for t, b in zip(e[2], floor))), len(stream))
         repeated = max(repeated, first)
@@ -1662,9 +1662,11 @@ def aggregate_codex(results, daily, origin_map):
 
 
 def _codex_thread(stem, meta):
-    """A file's thread id: from its first line or else from its name."""
-    named = _UUID.search(stem)
-    return meta.get("session_id") or (named.group() if named else stem)
+    """A file's thread id. Without its first line, a fork's metadata is its parent's, so its name decides."""
+    named, thread = _UUID.search(stem), meta.get("session_id")
+    if thread and (meta.get("identified", True) or not named):
+        return thread
+    return named.group() if named else stem
 
 
 def _add_codex_history(results, daily):

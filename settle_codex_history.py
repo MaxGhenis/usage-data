@@ -72,6 +72,15 @@ def peak(stream):
     return [max(values) for values in zip(*(e[2] for e in stream))] or [0, 0, 0]
 
 
+def shows_less(stream, other):
+    """Whether a stream lacks usage that the other one shows, before a reset or at its end."""
+    def epochs(events):
+        starts = [0, *(i for i, e in enumerate(events) if e[4]), len(events)]
+        return [sum(peak(events[a:b])) for a, b in zip(starts, starts[1:])]
+    mine, theirs = epochs(stream), epochs(other)
+    return len(mine) < len(theirs) or sum(mine) < sum(theirs)
+
+
 def convert_v3(stem, saved, known):
     """Re-use the counters in place. v3 saved no ordinals or turn ids."""
     meta, stream = saved["meta"], saved["token_stream"]
@@ -183,7 +192,8 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
     classes = report["classes"] = {k: {} for k in CLASSES}
     unresolved = report["unresolved"] = {"counted": {}, "left_out": {}}
     archives = report["archives"] = {k: {"files": 0, "months": {}} for k in ("closed", "failed")}
-    stats = report["comparison"] = dict(both=0, agree=0, archive_behind=0, live_decoded=0, different_size=0)
+    stats = report["comparison"] = dict(both=0, agree=0, archive_behind=0, later_days_kept=0,
+                                        live_decoded=0, different_size=0)
     out.mkdir(parents=True, exist_ok=True)
     current, info, saved, names, sizes = {}, {}, {}, defaultdict(set), defaultdict(set)
     sql = "FROM files WHERE client='codex'"
@@ -195,7 +205,7 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
             info[path] = size, mtime
             sizes[stem].add(size)
             if r.get("meta", {}).get("session_id"):
-                names[r["meta"]["session_id"]].add(stem)
+                names[x._codex_thread(stem, r["meta"])].add(stem)
     live = {p: r for p, r in current.items() if r["_cache"]["algo"] >= x.CODEX_HISTORY_VERSION}
     live_names = {Path(p).stem for p in live}
     old = {Path(p).stem: p for p in current if Path(p).stem not in live_names}
@@ -222,7 +232,7 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
                           out / "archives.jsonl")
     joint = live.copy()
     kinds, tails = {}, {}
-    live_ids = {r.get("meta", {}).get("session_id") for r in live.values()} - {None}
+    live_ids = {x._codex_thread(Path(p).stem, r.get("meta", {})) for p, r in live.items()}
     known = {r["meta"]["session_id"] for r in live.values() if r.get("token_stream")} - {None}
     with readonly(september) as db:
         for stem in sorted(wanted):
@@ -241,7 +251,7 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
                 stats["both"] += 1
                 stats["agree"] += scanned[-1][2] == stream[-1][2]
             # An archive can hold less than was seen of its session before.
-            behind = bool(result) and sum(peak(scanned)) < sum(peak(stream))
+            behind = bool(result) and shows_less(scanned, stream)
             stats["archive_behind"] += behind
             if result and not behind and (scanned or not any(sum(e[2]) for e in entries(prior))):
                 kind = "archive"
@@ -249,10 +259,8 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
                 kind = "september"
                 if stem in old:
                     length, modified = info[path]
-                    if length > size or modified > mtime:
-                        last = x._utc_day(stream[-1][0])
-                        tails[stem] = [e for e in entries(prior) if e[0] > last]
-                    elif size not in sizes[stem]:  # copies of one session can differ in size
+                    # Copies of one session can differ in size.
+                    if length <= size and modified <= mtime and size not in sizes[stem]:
                         errors["September size mismatch"] += 1
                 result = {"meta": snapshot.get("meta", {}), "token_stream": stream}
                 errors["September thread also live"] += result["meta"].get("session_id") in live_ids
@@ -264,6 +272,10 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
             names[thread].add(stem)
             if result.get("token_stream"):
                 known.add(thread)
+                # What the old row has from later days, neither source has seen.
+                last = x._utc_day(result["token_stream"][-1][0])
+                tails[stem] = [e for e in entries(prior) if e[0] > last]
+                stats["later_days_kept"] += bool(tails[stem])
             kinds[stem] = kind
             joint[path] = result
     del current, scans
