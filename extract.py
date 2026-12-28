@@ -81,7 +81,7 @@ import sqlite3
 import time
 import traceback
 from collections import defaultdict
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import date, datetime, timezone
 from functools import cmp_to_key, lru_cache
 from multiprocessing.connection import wait
@@ -592,7 +592,7 @@ def _line_number(line):
         return None
 
 
-def scan_codex_file(path: str):
+def scan_codex_file(path: str, lines=None):
     """Scan metadata and token counters, retaining no prompts or messages.
 
     ``token_stream`` holds [timestamp, model, cumulative components, last
@@ -610,7 +610,7 @@ def scan_codex_file(path: str):
     events = []
     before = line = ""
     try:
-        with open(path, "r", errors="replace") as f:
+        with (nullcontext(lines) if lines is not None else open(path, "r", errors="replace")) as f:
             for i, text in enumerate(f):
                 before, line = line, text
                 if not any(marker in line for marker in (
@@ -839,7 +839,8 @@ def _codex_parent_run(stream, parents, meta):
     return best
 
 
-def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_there=True):
+def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_there=True,
+                            audit=None):
     """Derive native requests from immutable, content-free per-file counters.
 
     Parent reconciliation deliberately happens after cache loading. A new
@@ -901,7 +902,9 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
             known_baseline = True
             continue
         delta = [max(0, t - b) for t, b in zip(total, baseline)]
-        tokens = sum(_codex_vector(delta))
+        observed = _codex_vector(delta)
+        tokens = sum(observed)
+        billed = None
         doubts = set()
         if tokens and i >= repeated and parent_known and not meta.get("history_base"):
             # Copied counters are in the parent's history and own ones are not.
@@ -967,12 +970,13 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
                     doubts.add("delta_last_mismatch")
                 if _epoch_second(ts) is None:
                     doubts.add("invalid_event_timestamp")
-                vector = _codex_vector(delta)
+                billed = vector = _codex_vector(delta)
                 native.append([ts, model, vector, last[0] if last is not None else None])
                 bucket = daily[_utc_day(ts)][model]
                 for j, value in enumerate(vector):
                     bucket[j] += value
-        if i >= inherited and any(t < b for t, b in zip(total, baseline)):
+        backwards = i >= inherited and any(t < b for t, b in zip(total, baseline))
+        if backwards:
             # Not an explicit reset, so it clamps. If the counter did start
             # again, what it adds until it catches up is missing.
             reasons.add("counter_went_back")
@@ -980,6 +984,17 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
         if doubts and tokens:
             unresolved += tokens
             reasons |= doubts
+        if audit and (doubts or backwards):
+            # A doubtful initial counter can include both a billed request
+            # and an unverified baseline. Price the two parts separately.
+            size = last[0] if last is not None else None
+            if billed:
+                audit(result, "counted", ts, model, billed, size)
+                observed = [a - b for a, b in zip(observed, billed)]
+            if backwards and not tokens and last:
+                observed = _codex_vector(last)
+            if sum(observed):
+                audit(result, "left_out", ts, model, observed, size)
         baseline = [max(a, b) for a, b in zip(baseline, total)]
     if meta.get("unreadable"):
         reasons.add("unreadable_counter")
@@ -1382,7 +1397,7 @@ def _with_earlier_files(files, by_file):
     return list(found.values()), all_there
 
 
-def reconcile_codex_results(results):
+def reconcile_codex_results(results, *, audit=None):
     """Reconcile every child against all available parent streams at once.
 
     {label: (path, result)}, one entry per file that counts. The label is the
@@ -1406,7 +1421,7 @@ def reconcile_codex_results(results):
                  for parent in by_id.get(parent_id, []) if parent is not result], by_file)
             base_totals = () if not meta.get("history_base") or meta.get("starts_at_zero") else (
                 _codex_base_totals(meta, by_file))
-            result = _reconcile_codex_result(result, parents, base_totals, repeated, all_there)
+            result = _reconcile_codex_result(result, parents, base_totals, repeated, all_there, audit)
         reconciled[label] = (path, result)
     # Indexes are only a runtime acceleration and never enter cache/output.
     for _path, result, _repeated in files.values():
