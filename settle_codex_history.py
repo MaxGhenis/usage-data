@@ -115,6 +115,34 @@ def private(path, records):
     Path(f.name).replace(path)
 
 
+def scan_archives(current, info, live, may_open, workers, say, archives, stats):
+    paths = [p + ".zst" for p in current if Path(p + ".zst").is_file()]
+    allowed = set(map(str, may_open(paths) if callable(may_open) else may_open))
+    scans = {}
+
+    def read(path):
+        if path in allowed:
+            return decode(path, path[:-4] not in live)
+
+    say(f"Checking {len(paths)} archives")
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for archive, result in zip(paths, pool.map(read, paths)):
+            path = archive[:-4]
+            if result is None:
+                failure = archives["failed" if archive in allowed else "closed"]
+                failure["files"] += 1
+                for entry in entries(current[path]):
+                    add(failure["months"], *entry)
+            elif path in live:
+                stats["live_decoded"] += 1
+                stats["different_size"] += result != info[path][0]
+            else:
+                stem = Path(path).stem
+                if stem not in scans or len(result["token_stream"]) > len(scans[stem]["token_stream"]):
+                    scans[stem] = result
+    return scans
+
+
 def settle(cache, september, out, may_open, origins, workers=4, say=print):
     refuse({"empty origin map": int(not origins)})
     out = Path(out)
@@ -124,10 +152,10 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
     archives = report["archives"] = {k: {"files": 0, "months": {}} for k in ("closed", "failed")}
     stats = report["comparison"] = dict(both=0, agree=0, live_decoded=0, different_size=0)
     current, info, saved, names = {}, {}, {}, defaultdict(set)
-    sql = "SELECT path, stem, size, mtime, algo, present{} FROM files WHERE client='codex'"
+    sql = "FROM files WHERE client='codex'"
     with readonly(cache) as db:
         for path, stem, size, mtime, algo, present, raw in db.execute(
-                sql.format(", result")):
+                "SELECT path, stem, size, mtime, algo, present, result " + sql):
             r = current[path] = json.loads(raw)
             r["_cache"] = dict(algo=algo, present=bool(present))
             info[path] = size, mtime
@@ -149,37 +177,16 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
     check_parts(report["published"], report["old"], report["live_alone"])
 
     with readonly(september) as db:
-        for path, stem, size, mtime, _, _ in db.execute(sql.format("") + " AND algo=3 ORDER BY size, mtime, path"):
+        for path, stem, size, mtime in db.execute(
+                "SELECT path, stem, size, mtime " + sql + " AND algo=3 ORDER BY size, mtime, path"):
             if stem not in live_names:
                 saved[stem] = path, size, mtime  # longest of duplicate paths
     wanted = old.keys() | saved.keys()
-    paths = [p + ".zst" for p in current if Path(p + ".zst").is_file()]
-    allowed = set(may_open(paths) if callable(may_open) else may_open)
-    scans = {}
-
-    def read(path):
-        if path in allowed:
-            return decode(path, path[:-4] not in live)
-
-    say(f"Checking {len(paths)} archives")
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for archive, result in zip(paths, pool.map(read, paths)):
-            path = archive[:-4]
-            if result is None:
-                failure = archives["failed" if archive in allowed else "closed"]
-                failure["files"] += 1
-                for entry in entries(current[path]):
-                    add(failure["months"], *entry)
-            elif path in live:
-                stats["live_decoded"] += 1
-                stats["different_size"] += result != info[path][0]
-            elif Path(path).stem in wanted:
-                scans[Path(path).stem] = result
-
+    scans = scan_archives(current, info, live, may_open, workers, say, archives, stats)
     joint = live.copy()
     kinds, tails, errors = {}, {}, Counter()
     live_ids = {r.get("meta", {}).get("session_id") for r in live.values()} - {None}
-    known = set(live_ids)
+    known = {r["meta"]["session_id"] for r in live.values() if r.get("token_stream")} - {None}
     with readonly(september) as db:
         for stem in sorted(wanted):
             path = old.get(stem) or saved[stem][0]
@@ -190,11 +197,14 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
                 raw, = db.execute("SELECT result FROM files WHERE path=?", (source,)).fetchone()
                 snapshot = json.loads(raw)
                 stream = snapshot.get("token_stream", [])
+                if snapshot.get("meta", {}).get("session_id"):
+                    names[snapshot["meta"]["session_id"]].add(stem)
             if result:
                 kind = "archive"
                 if stream:
                     stats["both"] += 1
-                    stats["agree"] += bool(result["token_stream"] and result["token_stream"][-1][2] == stream[-1][2])
+                    scanned = result["token_stream"]
+                    stats["agree"] += bool(scanned and scanned[-1][2] == stream[-1][2])
             elif stream or stem not in old:
                 kind = "september"
                 if stem in old:
@@ -204,7 +214,7 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
                         tails[stem] = [e for e in entries(prior) if e[0] > last]
                     elif length != size:
                         errors["September size mismatch"] += 1
-                result = {"meta": snapshot["meta"], "token_stream": stream}
+                result = {"meta": snapshot.get("meta", {}), "token_stream": stream}
                 errors["September thread also live"] += result["meta"].get("session_id") in live_ids
             else:
                 kind = "kept" if any(sum(e[2]) for e in entries(prior)) else "empty"
@@ -218,6 +228,7 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
                 known.add(thread)
             kinds[stem] = kind
             joint[path] = result
+    del current, scans
     errors["threads with two names"] = sum(len(v) > 1 for v in names.values())
     refuse(errors)
     for path, r in joint.items():
@@ -245,16 +256,17 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
         reasons = r.get("accounting", {}).get("unresolvedReasons", [])
         days, cost = Counter(), 0.0
         total = list(stream[-1][2]) if stream else [0, 0, 0]
+        # Daily-only amounts have no request sizes. Estimate the last
+        # counter by adding them to the last observed total, if any.
         tail = tails.get(stem, [])
-        # Daily-only usage is unverified and priced at the ordinary rate.
-        if tail or kind == "kept":
+        unverified = list(entries(r)) if kind == "kept" else tail
+        if unverified:
             reasons = reasons + ["unverified_old_days"]
-        later_days = {e[0] for e in tail}
+        for day, model, v, size in unverified:
+            legacy += sum(v)
+            add(unresolved["counted"], day, model, v, size)
+            total = [total[0] + v[0] + v[3], total[1] + v[3], total[2] + v[4]]
         for day, model, v, size in chain(entries(r), tail):
-            if not stream or day in later_days:
-                legacy += sum(v)
-                add(unresolved["counted"], day, model, v, size)
-                total = [total[0] + v[0] + v[3], total[1] + v[3], total[2] + v[4]]
             long = size is not None and size > x.LONG_CONTEXT_INPUT_THRESHOLD
             vector = rows[day, model, group, long]
             for i, n in enumerate(v):
@@ -273,9 +285,9 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
     refuse({"sessions whose parts do not add up": inconsistent,
             "two classes": sum(n > 1 for n in seen.values()), "no class": len(wanted - seen.keys())})
     for (day, model, group, long), v in rows.items():
-        refuse({"unsafe public fields": int(group not in ("human", "automated") or
-                not re.fullmatch(r"[a-zA-Z0-9_.-]+", model) or x._UUID.search(model) is not None
-                or model in names or model in wanted or x._utc_day(day) != day)})
+        if (group not in ("human", "automated") or not re.fullmatch(r"[a-zA-Z0-9_.-]+", model)
+                or x._UUID.search(model) or model in names or model in wanted or x._utc_day(day) != day):
+            raise ValueError("unsafe public fields")
         add(report["file"], day, model, v, x.LONG_CONTEXT_INPUT_THRESHOLD + 1 if long else None)
     check_parts(report["file"], *classes.values())
     stamp = dict(date=date.today().isoformat(), september_sha256=digest(september),

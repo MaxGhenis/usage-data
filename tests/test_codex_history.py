@@ -386,7 +386,7 @@ def test_shortened_return_can_hide_an_old_reset(tmp_path, refresh):
 
 
 def test_uncertain_amounts_and_dollars_split_across_both_sides(tmp_path):
-    records = [metadata("fork", "missing"), context(), token([100, 0, 10], [10, 0, 1])]
+    records = [metadata("fork", "missing"), context(), task(), token([100, 0, 10], [10, 0, 1])]
     public, report, _ = run(tmp_path, {}, {"fork.jsonl": (3, v3(records))})
     assert public["stamp"]["unresolved"] == {"counted": 11, "left_out": 99}
     for key, n in (("counted", 1), ("left_out", 9)):
