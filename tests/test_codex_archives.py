@@ -223,3 +223,33 @@ def _in_process(scan_fn, paths, workers):
     """Stands in for the scan processes, which don't know this test's changes."""
     for path in paths:
         yield path, scan_fn(path)
+
+
+@pytest.mark.parametrize("reader", ["usage", "prompts"])
+def test_damaged_archives_without_prior_results_stop_refresh(tmp_path, monkeypatch, reader):
+    monkeypatch.setattr(extract, "_scan_files", _in_process)
+    path = tmp_path / "one.jsonl"
+    scan(path, [metadata("one"), context(), prompt(), token([100, 40, 20], [100, 40, 20])])
+    warm = archive(path)
+    con = extract._cache_conn()
+
+    def read(paths):
+        files = list(map(str, paths))
+        if reader == "usage":
+            daily = extract.DailyUsage()
+            extract.aggregate_codex(cached(con, files), daily, {})
+            return sum(total_daily(daily))
+        return build_usage._count_prompts(([], [], files), set(files))["2026-07-02"]["codex"]
+
+    try:
+        before = read([warm])
+        cold = [tmp_path / f"other{i}.jsonl.zst" for i in range(2)]
+        frame = warm.read_bytes()
+        for item in [warm, *cold]:
+            item.write_bytes(frame + frame[:-2])
+        assert read([warm]) == before > 0
+        with pytest.raises(RuntimeError, match=r"^2 .*archive") as raised:
+            read([warm, *cold])
+        assert "other" not in str(raised.value) and str(tmp_path) not in str(raised.value)
+    finally:
+        con.close()

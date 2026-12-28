@@ -108,7 +108,9 @@ def deleted(mac, path):
 
 
 def compressed(mac, path):
-    path.rename(f"{path}.zst")
+    result = archive(path)
+    path.unlink()
+    return result
 
 
 def renamed(mac, path):
@@ -449,8 +451,11 @@ def test_each_day_counts_the_most_that_was_ever_on_disk_and_open(steps):
             elif step == "open":
                 mac.shut.discard(path)
             elif path in disk and step in ("delete", "compress"):
-                del disk[path]
-                path.unlink() if step == "delete" else path.replace(f"{path}.zst")
+                row = disk.pop(path)
+                if step == "compress" and client == "codex":
+                    disk[compressed(mac, path)] = row
+                else:
+                    path.unlink()
             elif path in disk and step in ("move", "copy") and to != path:
                 to.parent.mkdir(parents=True, exist_ok=True)
                 mac.stamp(shutil.copy(path, to))
@@ -464,7 +469,7 @@ def test_each_day_counts_the_most_that_was_ever_on_disk_and_open(steps):
                     for path, (owner, held) in disk.items():
                         if owner == client and path not in mac.shut:
                             # Codex files of one name are copies, and the larger count holds for each day.
-                            key = path.name if client == "codex" else path
+                            key = path.name.removesuffix(".zst") if client == "codex" else path
                             here[key] = [max(pair) for pair in zip(here.get(key, (0, 0)), held)]
                     most[client] = [max(old, sum(held[i] for held in here.values())) for i, old in enumerate(most[client])]
                 assert mac.count() == {client: tuple(days) for client, days in most.items()}

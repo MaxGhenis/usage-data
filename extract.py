@@ -1248,6 +1248,12 @@ def _scan_files(scan_fn, paths, workers, size=16):
             process.join()
 
 
+def _check_archives(missing):
+    """Never publish a partial refresh or identify a damaged session in the log."""
+    if missing:
+        raise RuntimeError(f"{missing} unreadable Codex archives without a prior result")
+
+
 def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open, closed=None):
     """Return {path: result} for all files, using and refreshing the cache.
 
@@ -1292,12 +1298,15 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open
         else:
             on_disk.discard(p)
 
+    missing = 0
     if todo:
         with closing(_scan_files(scan_fn, [t[0] for t in todo], workers)) as scanned:
             for (p, size, mtime), (_path, res) in zip(todo, scanned):
                 if res is None:
                     # Unreadable or incomplete: keep the last scan and retry on the next run.
                     on_disk.discard(p)
+                    if p not in cached and p.endswith(".jsonl.zst"):
+                        missing += 1
                     continue
                 results[p] = res
                 con.execute(
@@ -1323,6 +1332,7 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open
         [(1 if p in on_disk else 0, p) for p in cached],
     )
     con.commit()
+    _check_archives(missing)
     return results
 
 

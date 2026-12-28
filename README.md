@@ -233,8 +233,10 @@ failed.
 The usage and prompt readers accept both JSONL and zstd-compressed JSONL.
 Install the `zstd` executable on the refresh machine. The readers search PATH
 and the standard Homebrew locations so launchd can find it. A missing or broken
-decoder stops the refresh and leaves the last page up. A broken archive keeps its last good scan and is retried
-on the next run. The two extensions share one session name.
+decoder stops the refresh and leaves the last page up. Both readers keep the
+last good result for a damaged archive and retry it on the next run. If either
+reader has no previous result, the refresh stops and reports how many archives
+it could not read. The two extensions share one session name.
 
 ## Tests
 

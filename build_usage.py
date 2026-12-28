@@ -49,6 +49,7 @@ from collections import Counter, defaultdict
 from itertools import chain
 from zoneinfo import ZoneInfo
 
+import extract
 from access import openable
 from extract import (
     HUMAN_ORIGINS,
@@ -176,8 +177,9 @@ def _prompts_in(con, saved, files, count, session):
 
     ``session`` says which files are copies of each other. They count once.
     """
-    found, read = {}, 0
+    found, read, missing = {}, 0, 0
     for path in files:
+        stat = None
         try:
             known, days = saved.get(path, (None, None))
             stat = os.stat(path)
@@ -192,10 +194,18 @@ def _prompts_in(con, saved, files, count, session):
                 if read % SAVE_EVERY == 0:
                     con.commit()  # a first run reads every file, so keep what it has done
         except OSError:
-            continue
+            if not path.endswith(".jsonl.zst"):
+                continue
+            if path not in saved:
+                missing += 1
+                continue
+            if stat is None:
+                continue
+            days = json.loads(saved[path][1])
         if days:
             found[path] = stat, days
     con.commit()
+    extract._check_archives(missing)
     sessions = defaultdict(Counter)
     for path, (stat, days) in found.items():
         # A file that has moved in the meantime may have been counted in its new place too.
