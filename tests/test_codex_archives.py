@@ -253,3 +253,41 @@ def test_damaged_archives_without_prior_results_stop_refresh(tmp_path, monkeypat
         assert "other" not in str(raised.value) and str(tmp_path) not in str(raised.value)
     finally:
         con.close()
+
+
+@pytest.mark.parametrize("output", ["printf '{'", "exec >&-"])
+def test_stalled_decoder_is_damage_and_is_reaped(tmp_path, monkeypatch, output):
+    # A partial line can block a readline. Closing stdout can block the final wait.
+    path = tmp_path / "one.jsonl.zst"
+    path.touch()
+    decoder = tmp_path / "zstd"
+    decoder.write_text(f"#!/bin/sh\n{output}\nexec sleep 2\n")
+    decoder.chmod(0o755)
+    monkeypatch.setattr(shutil, "which", lambda *a, **kw: str(decoder))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess([], 0, b"ok\n"))
+    monkeypatch.setattr(extract, "_ZSTD_IDLE_SECONDS", 0.1, raising=False)
+    started = []
+    popen = subprocess.Popen
+
+    def start(*args, **kwargs):
+        started.append(popen(*args, **kwargs))
+        return started[-1]
+
+    monkeypatch.setattr(subprocess, "Popen", start)
+    assert extract.scan_codex_file(str(path)) is None
+    assert started[0].returncode < 0
+    with pytest.raises(ChildProcessError):
+        os.waitpid(started[0].pid, os.WNOHANG)
+
+
+def test_input_progress_restarts_ten_minutes_of_short_waits(tmp_path):
+    # Exercise the real budget without sleeping or comparing wall clocks.
+    path = tmp_path / "compressed"
+    path.write_bytes(b"x")
+    with path.open("rb") as source:
+        waits = extract._decoder_waits(source)
+        assert [next(waits) for _ in range(599)] == [1] * 599
+        source.read(1)
+        assert [next(waits) for _ in range(600)] == [1] * 600
+        with pytest.warns(UserWarning, match="progress"), pytest.raises(OSError):
+            next(waits)

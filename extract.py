@@ -73,11 +73,13 @@ cache.
 from __future__ import annotations
 
 import glob
+import io
 import json
 import multiprocessing
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import time
@@ -600,6 +602,35 @@ def _session_stem(path):
 
 
 _ZSTD_SAMPLE = bytes.fromhex("28b52ffd04581900006f6b0ad26083cb")  # "ok" and a newline
+_ZSTD_IDLE_SECONDS = 600
+
+
+def _decoder_waits(source):
+    """Charge only the requested wait, even if the whole job was suspended."""
+    left, position = _ZSTD_IDLE_SECONDS, source.tell()
+    while left > 0:
+        seconds = min(1, left)
+        yield seconds
+        left -= seconds
+        # zstd can consume more input without writing to the pipe yet.
+        if source.tell() > position:
+            left, position = _ZSTD_IDLE_SECONDS, source.tell()
+    warnings.warn("zstd stopped making progress while decoding an archive")
+    raise OSError("incomplete compressed session")
+
+
+class _DecoderOutput(io.RawIOBase):
+    """Bound each pipe read, including reads in the middle of a long line."""
+    def __init__(self, source, pipe):
+        self.source, self.pipe = source, pipe
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        for seconds in _decoder_waits(self.source):
+            if wait([self.pipe], seconds):
+                return self.pipe.readinto(buffer)
 
 
 @lru_cache(maxsize=None)
@@ -634,14 +665,31 @@ def _session_text(path):
         try:
             decoder = subprocess.Popen(
                 [_zstd_binary(), "-dcq"], stdin=source, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace")
+                stderr=subprocess.DEVNULL, bufsize=0, start_new_session=True)
         except OSError as exc:
             raise RuntimeError("cannot start zstd to read compressed Codex sessions") from exc
         with decoder:
-            yield decoder.stdout, os.fstat(source.fileno())
-            # Closing the pipe early makes a sound decoder fail too.
-            left_early = bool(decoder.stdout.read(1))
-        if decoder.returncode and not left_early:
+            try:
+                output = _DecoderOutput(source, decoder.stdout)
+                with io.TextIOWrapper(output, encoding="utf-8", errors="replace") as lines:
+                    yield lines, os.fstat(source.fileno())
+                    if lines.read(1):
+                        return  # the reader deliberately left the session early
+                # A decoder may close stdout and then stall before exiting.
+                for seconds in _decoder_waits(source):
+                    try:
+                        decoder.wait(timeout=seconds)
+                        break
+                    except subprocess.TimeoutExpired:
+                        pass
+            finally:
+                if decoder.returncode is None:
+                    # Stop the decoder and any helpers before Popen waits for it.
+                    try:
+                        os.killpg(decoder.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+        if decoder.returncode:
             # Never expose a session name in the refresh log.
             warnings.warn("zstd could not decode a complete session; keeping any prior scan")
             raise OSError("incomplete compressed session")

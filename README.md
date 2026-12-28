@@ -236,7 +236,9 @@ and the standard Homebrew locations so launchd can find it. A missing or broken
 decoder stops the refresh and leaves the last page up. Both readers keep the
 last good result for a damaged archive and retry it on the next run. If either
 reader has no previous result, the refresh stops and reports how many archives
-it could not read. The two extensions share one session name.
+it could not read. A decoder that makes no progress for ten minutes of short
+waits is stopped and handled like a damaged archive. The two extensions share
+one session name.
 
 ## Tests
 
