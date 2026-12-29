@@ -33,7 +33,7 @@ Output schema (daily buckets unchanged; additive pricing/accounting metadata):
                 automated tokens, automated cost], ...]} ],
   "pricing": {note, models:[...], unpriced:[{client, model, tokens}]},
   "accounting": {codex:{unresolvedFiles, unresolvedTokens, legacyCacheOnlyTokens,
-                        closedFiles, estimatedTokens}, claude:{closedFiles}},
+                        closedFiles, estimatedTokens, returnedFiles}, claude:{closedFiles}},
   "leaderboards": {tokscale, straude}
 }
 """

@@ -156,40 +156,30 @@ def test_a_run_past_midnight_is_shared_out_by_the_time(place):
     assert {day: sum(v) for (day, _, _), v in cells(place.read()).items()} == {"2026-10-05": 275, "2026-10-06": 825}
 
 
-@pytest.mark.parametrize("stem", [f"rollout-2026-10-05T10-00-00-{name(1)}", "renamed"])
-@pytest.mark.parametrize("totals,counts", [
-    ([[1000, 900, 100]], 1100),                         # the same session: its own counters are better than the estimate
-    ([[1000, 900, 100], [1500, 1000, 200]], 1700),      # it went on
-    ([[300, 0, 10]], 1100)])                            # only a part of it came back
-def test_a_session_that_comes_back_counts_from_the_source_that_knows_more(place, stem, totals, counts):
-    place.index(run(1), run(2))
+@pytest.mark.parametrize("stem,thread,first_line", [
+    (f"rollout-2026-10-05T10-00-00-{name(1)}", name(1), True), ("renamed", name(1), True),
+    (f"backup-{name(1)}", name(1), False), (f"rollout-{name(7)}", name(1), True), (f"rollout-{name(2)}", name(1), True)])
+@pytest.mark.parametrize("totals", [[[1000, 900, 100]], [[1000, 900, 100], [1500, 1000, 200]], [[300, 0, 10]]])
+def test_a_session_file_that_comes_back_is_reported_and_changes_nothing(place, stem, thread, first_line, totals):
+    place.index(run(1), run(2, 400))
     place.run(name(1), name(2))
-    place.session(stem, name(1), *totals)
-    daily = place.read()
-    assert total(daily) == counts + 1100
-    assert daily.accounting["codex"]["estimatedTokens"] == (2200 if len(totals) == 1 and counts != totals[0][0] + totals[0][2] else 1100)
-    if counts == 1700:
-        assert daily["2026-10-05"]["automated"]["codex"][SOL] == [500 + 100, 0, 0, 1000 + 900, 200 + 100]
-        price = lambda v: extract.cost_usd(SOL, v, "2026-10-05")
-        assert daily.codex_costs["2026-10-05"]["automated"][SOL] == pytest.approx(
-            price([500, 0, 0, 1000, 200]) + price([100, 0, 0, 900, 100]))
+    before = place.read()
+    place.session(stem, thread, *totals, first_line=first_line)
+    place.session("copy", name(1), *totals)
+    after = place.read()
+    assert cells(after) == cells(before) and after.codex_costs == before.codex_costs
+    # Two copies of a session merge before anything is counted, unless their names contradict each other.
+    assert before.accounting["codex"]["returnedFiles"] == 0 and after.accounting["codex"]["returnedFiles"] in (1, 2)
 
 
-def test_two_files_of_a_thread_count_together(place):
-    place.index(run(1))
+def test_a_helper_of_an_indexed_thread_still_counts_without_what_it_inherited(place):
+    place.index(run(1, 1000))
     place.run(name(1))
-    place.session(f"rollout-2026-10-05T10-00-00-{name(1)}", name(1), [600, 0, 0])
-    place.session(f"rollout-2026-10-06T10-00-00-{name(1)}_{name(5)}", name(1), [700, 0, 0], day="2026-10-06")
-    assert {day: sum(v) for (day, _, _), v in cells(place.read()).items()} == {"2026-10-05": 600, "2026-10-06": 700}
-
-
-def test_a_file_that_names_one_thread_and_describes_an_indexed_one_stays_out_and_is_reported(place):
-    place.index(run(1))
-    place.run(name(1))
-    place.session(f"backup-{name(7)}", name(1), [1000, 900, 100])
-    daily = place.read()
-    assert total(daily) == 1100
-    assert (daily.accounting["codex"]["unresolvedFiles"], daily.accounting["codex"]["unresolvedTokens"]) == (1, 1100)
+    place.session(name(1), name(1), [900, 0, 100])
+    records = [inherit.metadata(name(3), name(1), True, "2026-10-05T10:05:00Z"), {"type": "turn_context", "payload": {"model": SOL}},
+               inherit.token([900, 0, 100], [900, 0, 100], "2026-10-05T10:05:00Z"), inherit.token([950, 0, 100], [50, 0, 0], "2026-10-05T10:06:00Z")]
+    (place.root / f"sessions/{name(3)}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+    assert total(place.read()) == 1050
 
 
 def test_a_session_that_the_index_does_not_have_counts_as_ever(place):
@@ -197,26 +187,41 @@ def test_a_session_that_the_index_does_not_have_counts_as_ever(place):
     place.run(name(1))
     place.session(f"rollout-2026-10-05T10-00-00-{name(2)}", name(2), [10, 0, 0])
     daily = place.read()
-    assert total(daily) == 1110 and daily.accounting["codex"]["unresolvedFiles"] == 0
+    assert total(daily) == 1110 and daily.accounting["codex"]["returnedFiles"] == 0
 
 
 def test_a_later_run_keeps_what_was_counted(place):
     place.index(run(1), run(2))
-    place.run(name(1))
-    assert place.run(name(2))["threads"] == 2 and total(place.read()) == 2200
-    place.page = place.cache((name(1), {}))     # a part has come back
-    assert place.run(name(2))["threads"] == 2 and total(place.read()) == 2200
+    first = place.run(name(1))
+    second = place.run(name(2))
+    assert second["threads"] == 2 and total(place.read()) == 2200
+    assert second["earlier"] == [{k: first[k] for k in ("made", "mix", "mix_runs")}]
+    third = place.run()
+    assert third["threads"] == 2 and [e["made"] for e in third["earlier"]] == [second["made"], first["made"]]
 
 
-def test_a_later_run_counts_what_codex_has_counted_since(place):
+@pytest.mark.parametrize("known", [False, True])
+def test_a_later_run_counts_what_codex_has_counted_since(place, known):
     place.index(run(1))
     place.run(name(1))
-    place.states.clear()
-    place.index(run(1, 1500))
-    assert place.run(name(1))["tokens"] == 1500
-    place.states.clear()
-    place.index(run(1, 200))
-    assert place.run(name(1))["tokens"] == 1500
+    if known:       # a part of the session has come back, and the page's cache has seen it
+        place.page = place.cache((name(1), {}))
+    for tokens, counted in ((1500, 1500), (200, 1500)):
+        place.states.clear()
+        place.index(run(1, tokens))
+        assert place.run()["tokens"] == counted == total(place.read())
+
+
+@pytest.mark.parametrize("trouble", ["no private file", "another private file", "no public file"])
+def test_a_later_run_does_not_replace_what_it_cannot_check(place, trouble):
+    place.index(run(1), run(2, 200))
+    place.run(name(1))
+    public, private = place.root / "codex_index.json", place.root / "indexed-threads.json"
+    {"no private file": private.unlink, "another private file": lambda: private.write_text("{}"), "no public file": public.unlink}[trouble]()
+    before = {f: f.read_bytes() for f in (public, private) if f.exists()}
+    with pytest.raises((SystemExit, FileNotFoundError)):
+        place.run(name(2))
+    assert {f: f.read_bytes() for f in (public, private) if f.exists()} == before
 
 
 def test_the_refresh_adds_the_file_and_the_page_says_so(place, monkeypatch):

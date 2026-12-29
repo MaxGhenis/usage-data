@@ -127,8 +127,10 @@ content, no file paths, no project names.
     the same tier (all `sol` models, for example) if there are fewer than 1,000.
     A thread that ran past midnight (UTC) is divided by the time. Long requests
     can't be told apart, so all have the ordinary rate.
-  - Each thread counts from one source. Should its session files come back, they
-    count if they hold at least as many tokens as the index, and the index if not.
+  - These threads count from the index only. Should their session files come back,
+    they don't count, and `accounting.codex.returnedFiles` says how many there
+    are. If Codex goes on with such a thread, its number in the index grows, and
+    the next run of `codex_index.py` takes that over.
 - **Coverage:** `~/.codex{,-2,-3,-4}/{sessions,archived_sessions}`, the same
   two folders anywhere under `~/.subfleet/lanes/codex-*`, OpenClaw codex
   homes, and `~/.claude/projects` (including `subagents/` transcripts).

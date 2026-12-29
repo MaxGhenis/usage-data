@@ -1614,38 +1614,10 @@ def _load_codex_index():
     return threads
 
 
-def _codex_thread(stem, meta):
-    """A file's thread id. Without its first line, a fork's metadata is its parent's, so its name decides."""
-    named, thread = _UUID.search(stem), (meta or {}).get("session_id")
-    if thread and (meta.get("identified", True) or not named):
-        return thread
-    return named.group() if named else stem
-
-
-def _one_source(reconciled, indexed):
-    """(threads that count from the index, labels of the files that don't count, those among them that are in doubt).
-
-    Session files can come back, from a backup for example. A thread then counts
-    from its files if they hold at least as many tokens as the index, and from the
-    index if not. A file that names one thread and holds the metadata of an indexed
-    one can be a copy of that one or its fork: it stays out and is reported.
-    """
-    files, doubtful = defaultdict(list), set()
-    for label, (path, result) in reconciled.items():
-        thread = _codex_thread(Path(path).stem, result.get("meta"))
-        if thread in indexed:
-            files[thread].append(label)
-        elif (result.get("meta") or {}).get("session_id") in indexed:
-            doubtful.add(label)
-    back = {thread for thread, labels in files.items()
-            if sum(map(_codex_tokens, (reconciled[label][1] for label in labels)))
-            >= sum(sum(row[3]) for row in indexed[thread])}
-    out = {label for thread, labels in files.items() if thread not in back for label in labels}
-    return {t: rows for t, rows in indexed.items() if t not in back}, out | doubtful, doubtful
-
-
-def _codex_tokens(result):
-    return sum(sum(v) for models in result.get("daily", {}).values() for v in models.values())
+def _is_indexed(path, result, indexed):
+    """Whether a session file belongs to a thread that the index counts, by its name or by its first line."""
+    named = _UUID.search(Path(path).stem)
+    return bool({named and named.group(), (result.get("meta") or {}).get("session_id")} & indexed.keys())
 
 
 def aggregate_codex(results, daily, origin_map, indexed=None):
@@ -1659,21 +1631,20 @@ def aggregate_codex(results, daily, origin_map, indexed=None):
     reconciled = reconcile_codex_results(results)
     accounting = getattr(daily, "accounting", {}).get("codex")
     costs = getattr(daily, "codex_costs", None)
-    left_out, doubtful = (), ()
     if indexed:
-        indexed, left_out, doubtful = _one_source(reconciled, indexed)
         for rows in indexed.values():
             for day, model, group, vector in rows:
                 bucket = daily[day][group]["codex"][model]
                 for i, value in enumerate(vector):
                     bucket[i] += value
                 costs[day][group][model] += cost_usd(model, vector, day)
+        # Session files can come back, from a backup for example. The index has
+        # the whole total of their threads, so they are only reported.
+        returned = {label for label, (path, result) in reconciled.items() if _is_indexed(path, result, indexed)}
+        reconciled = {label: found for label, found in reconciled.items() if label not in returned}
         accounting["estimatedTokens"] = sum(sum(row[3]) for rows in indexed.values() for row in rows)
-        accounting["unresolvedFiles"] += len(doubtful)
-        accounting["unresolvedTokens"] += sum(_codex_tokens(reconciled[label][1]) for label in doubtful)
-    for label, (path, result) in reconciled.items():
-        if label in left_out:
-            continue
+        accounting["returnedFiles"] = len(returned)
+    for path, result in reconciled.values():
         origin = _codex_origin(Path(path).stem, result.get("meta"), origin_map)
         cache = result.get("_cache", {})
         cache_only = cache.get("present") is False

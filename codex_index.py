@@ -7,13 +7,14 @@ deleted. Run this by hand, after session files were deleted:
     python3 codex_index.py CHOSEN OUT CACHE [OLDER ...] -- STATE [STATE ...]
 
 ``CHOSEN`` is a JSON list of the threads that may be counted. Those that ``OUT``
-has already stay. New ones that ``CACHE``, the page's scan cache, knows are left
-out, because the page has them. ``OLDER`` caches only help with the estimates.
+has already stay, with a higher total if Codex has counted more since. New ones
+that ``CACHE``, the page's scan cache, knows are left out, because the page has
+them. ``OLDER`` caches only help with the estimates.
 
 ``OUT/codex_index.json`` holds totals by day, model and kind, and is public.
 ``OUT/indexed-threads.json`` has the same thread by thread. It is private: put it
-beside the scan cache before the public file goes live. If the file of a thread
-comes back, extract.py takes the one of the two that knows more tokens.
+beside the scan cache before the public file goes live. From then on these threads
+count from here only, even if their session files come back.
 
 What the index doesn't say is estimated: the shares of input, repeated input and
 output, from the last counters of the runs in the caches, model by model, and on
@@ -56,7 +57,7 @@ def read_caches(paths):
                     known |= {t for t in (named and named.group(), result.get("meta", {}).get("session_id")) if t}
                 stream = result.get("token_stream")
                 if stream:      # a thread in several files or caches counts once, with its longest history
-                    thread, total = x._codex_thread(stem, result.get("meta")), stream[-1][2]
+                    thread, total = result.get("meta", {}).get("session_id") or named and named.group() or stem, stream[-1][2]
                     last[thread] = max(last.get(thread, (0,)), (len(stream), total, stream[-1][1] or ""))
     for _length, total, model in last.values():
         for i, n in enumerate((1, total[0] - total[1], total[1], total[2])):
@@ -128,14 +129,22 @@ def count(threads, chosen, known, mixes):
 
 
 def main(chosen, out, caches, states, made):
+    public, private = Path(out) / "codex_index.json", Path(out) / "indexed-threads.json"
+    before, old = {}, None
+    if public.exists() or private.exists():
+        old, text = json.loads(public.read_text())["stamp"], private.read_bytes()
+        if hashlib.sha256(text).hexdigest() != old["threads_sha256"]:
+            raise SystemExit("codex_index.json and indexed-threads.json in OUT don't belong together")
+        before = json.loads(text)
     known, mixes = read_caches(caches)
-    counted, stamp = count(read_index(states), json.loads(Path(chosen).read_text()), known, mixes)
-    private = Path(out) / "indexed-threads.json"
-    if private.exists():
-        tokens = lambda rows: sum(sum(row[3]) for row in rows)
-        for thread, rows in json.loads(private.read_text()).items():
-            if tokens(rows) >= tokens(counted.get(thread, ())):     # unless Codex has counted more since
-                counted[thread] = rows
+    counted, stamp = count(read_index(states), {*json.loads(Path(chosen).read_text()), *before},
+                           known - before.keys(), mixes)
+    tokens = lambda rows: sum(sum(row[3]) for row in rows)
+    for thread, rows in before.items():
+        if tokens(rows) >= tokens(counted.get(thread, ())):
+            counted[thread] = rows
+    if old:     # where the rows that stayed have their estimates from
+        stamp["earlier"] = [{k: v for k, v in old.items() if k in ("made", "mix", "mix_runs")}, *old.get("earlier", [])]
     cells = defaultdict(lambda: [0] * x.N_FIELDS)
     for rows in counted.values():
         for day, model, group, vector in rows:
@@ -146,7 +155,7 @@ def main(chosen, out, caches, states, made):
     private.write_bytes(text)
     private.chmod(0o600)
     lines = ",\n".join(json.dumps([*key, vector]) for key, vector in sorted(cells.items()))
-    (Path(out) / "codex_index.json").write_text(f'{{"stamp": {json.dumps(stamp)},\n"rows": [\n{lines}\n]}}\n')
+    public.write_text(f'{{"stamp": {json.dumps(stamp)},\n"rows": [\n{lines}\n]}}\n')
     return stamp
 
 
