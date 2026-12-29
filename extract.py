@@ -88,6 +88,7 @@ from functools import cmp_to_key, lru_cache
 from multiprocessing.connection import wait
 from pathlib import Path
 
+import antigravity
 from access import openable
 
 HOME = Path.home()
@@ -215,6 +216,11 @@ PRICING = {
     "claude-sonnet-4":  {"input": 3.0,  "cached": 0.30, "output": 15.0, "cw5m": 3.75,  "cw1h": 6.0,  "source": "Anthropic list"},
     "claude-haiku-5-5": {"input": 0.1,  "cached": 0.01, "output": 0.5,  "cw5m": 0.125, "cw1h": 0.2,  "source": "Anthropic list (prompts up to 100k tokens)"},
     "claude-haiku-4-5": {"input": 1.0,  "cached": 0.10, "output": 5.0,  "cw5m": 1.25,  "cw1h": 2.0,  "source": "Anthropic list"},
+    # Google. A cache write costs what other input costs until January 12, 2027 (RATE_CHANGES).
+    "gemini-4-carbon":   {"input": 4.0, "cached": 0.20,  "output": 20.0, "cw5m": 4.0, "source": "Google list"},
+    "gemini-4-neon":     {"input": 3.0, "cached": 0.15,  "output": 15.0, "cw5m": 3.0, "source": "Google list"},
+    "gemini-4-hydrogen": {"input": 1.5, "cached": 0.075, "output": 7.5,  "cw5m": 1.5, "source": "Google list"},
+    "gemini-4-helium":   {"input": 1.5, "cached": 0.075, "output": 7.5,  "cw5m": 1.5, "source": "Google list"},
     # OpenAI
     "gpt-6.3-astra":   {"input": 8.0,  "cached": 0.40, "output": 40.0, "source": "OpenAI list"},
     "gpt-6.2-astra":   {"input": 8.0,  "cached": 0.40, "output": 40.0, "source": "OpenAI list"},
@@ -261,6 +267,9 @@ RATE_CHANGES = {
     "gpt-5.6": _GPT_5_6_SOL_CHANGES,
     "gpt-5.6-terra": [("2026-07-30", {"input": 2.0, "cached": 0.20, "output": 12.0})],
     "gpt-5.6-luna": [("2026-07-30", {"input": 0.2, "cached": 0.02, "output": 1.2})],
+    # Google's pricing page: from then on, cache writes on all Gemini 4 models cost 1.25 times the input.
+    **{model: [("2027-01-12", {"cw5m": 1.25 * PRICING[model]["input"]})]
+       for model in ("gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-4-helium")},
 }
 
 # Claude rates for a request whose prompt (input, cache reads and cache
@@ -1677,13 +1686,14 @@ def aggregate_codex(results, daily, origin_map, indexed=None):
 
 def session_files():
     """{client: paths} of every session file that holds usage."""
-    return {"codex": _list_files(CODEX_ROOTS), "claude": _list_files([CLAUDE_ROOT])}
+    return {"codex": _list_files(CODEX_ROOTS), "claude": _list_files([CLAUDE_ROOT]),
+            "antigravity": antigravity.files()}
 
 
 def extract_daily(workers: int = 8):
     """Full extraction, always publishable with additive accounting metadata."""
     files = session_files()
-    return _extract_daily(files, set(openable(files["codex"] + files["claude"])), workers)
+    return _extract_daily(files, set(openable(sum(files.values(), []))), workers)
 
 
 def _extract_daily(files, may_open, workers):
@@ -1707,6 +1717,10 @@ def _extract_daily(files, may_open, workers):
         dedupe_claude_rows(claude_results, lambda p: _claude_origin(p, origin_map)),
         daily,
     )
+    conversations, unread = antigravity.read(con, files["antigravity"], may_open)
+    antigravity.add(conversations, daily)
+    daily.accounting["antigravity"] = {
+        "closedFiles": sum(map(os.path.exists, set(files["antigravity"]) - may_open)), "unreadFiles": unread}
     con.close()
     _merge_seed(daily)
     return daily

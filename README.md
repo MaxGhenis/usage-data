@@ -3,7 +3,7 @@
 Public, auto-refreshed data file powering [maxghenis.com/usage](https://maxghenis.com/usage).
 
 `usage.json` is regenerated every ~30 minutes by `build_usage.py` + `extract.py`,
-which read the raw Claude Code and Codex session JSONL on my machine and
+which read the raw Claude Code, Codex and Antigravity sessions on my machine and
 aggregate to daily totals. Only daily aggregates are published: token counts,
 computed cost at public API list prices, and model breakdowns. No message
 content, no file paths, no project names.
@@ -61,8 +61,8 @@ content, no file paths, no project names.
 - **Some session files stay closed.** The machine keeps a list of session
   files that no script may open. Each script asks once (`access.py`), about
   every session file it could open, before it opens any. `closedFiles`, under
-  `accounting.codex` and `accounting.claude`, counts the closed files that are
-  on disk. Claude's prompt history counts as one of them if it's closed.
+  `accounting.codex`, `.claude` and `.antigravity`, counts the closed files that
+  are on disk. Claude's prompt history counts as one of them if it's closed.
   A result from an earlier scan still counts, for tokens and for prompts.
   Anything newer is missing, so the totals can be too low. Claude's prompt
   history can still hold a closed session's prompts.
@@ -132,14 +132,32 @@ content, no file paths, no project names.
     as well. `accounting.codex.returnedFiles` says how many such sessions the scan
     has seen. If Codex goes on with such a thread, its number in the index grows, and
     the next run of `codex_index.py` takes that over.
+- **Antigravity.** Google's agent app and command line keep one SQLite file per
+  conversation in `~/.gemini/antigravity{,-cli}/conversations`.
+  `antigravity.py` reads the token counters, the model, the time and the ids of
+  the requests in its `steps` table, and nothing else.
+  - A request counts once, retries that repeat it included. With an id it stays
+    counted if its step or its conversation is deleted. A request without a time
+    or a model gets those of its neighbor until its own are known.
+  - A conversation that is being written to waits for a later refresh. One that
+    can't be read keeps its last result, and `accounting.antigravity.unreadFiles`
+    counts it.
+  - Rates come from [Google's pricing page](https://ai.google.dev/gemini-api/docs/pricing).
+    Claude models used through Antigravity have Claude's prices.
+  - Conversations in the app count as human and those of the command line as
+    automated. That's a rule of thumb, because the files don't say who started
+    one: agents have worked in the app too.
+  - `byModel` and `byModelDaily` have a client `antigravity`. In `daily` and
+    `summary` it's part of `other`.
 - **Coverage:** `~/.codex{,-2,-3,-4}/{sessions,archived_sessions}`, the same
   two folders anywhere under `~/.subfleet/lanes/codex-*`, OpenClaw codex
-  homes, and `~/.claude/projects` (including `subagents/` transcripts).
+  homes, `~/.claude/projects` (including `subagents/` transcripts), and
+  Antigravity's two folders above.
   - The search under the lane homes skips folders named `node_modules`,
     `.git`, `plugins`, `skills`, `logs` and `tmp`. It doesn't look for more
     session folders inside one it has found, but it reads every session file
     in there.
-  - Only `.jsonl` files are read. Codex can be set to compress old sessions
+  - For Codex and Claude Code, only `.jsonl` files are read. Codex can be set to compress old sessions
     to `.jsonl.zst`; those keep their last cached result, if there is one.
 - **Human or automated** comes from [Logpile](https://logpile.ai)'s
   classification of where each session started. Sessions that Logpile doesn't
@@ -150,6 +168,7 @@ content, no file paths, no project names.
     automated, the terminal included.
   - Claude Code: a subagent takes its parent session's class and is automated
     if that is unknown too. Any other session is human.
+  - Antigravity: by its folder, see above.
 
 ### Known gaps in the Codex counts
 
@@ -269,6 +288,8 @@ uv run --no-project --with pytest --with hypothesis python -m pytest -q
   an earlier result; without rules that work, nothing is opened or written.
 - `tests/test_codex_index.py`: runs without a session file add up to exactly
   what Codex's index says, count once, and name no thread in public.
+- `tests/test_antigravity.py`: every Antigravity request counts once, one with an
+  id stays counted, and reading leaves the conversations' folder as it was.
 - `tests/test_accounting_properties.py`: every billed Claude request is
   counted exactly once at its billed vector, per-day totals equal the sum
   over unique requests, the result is independent of file order, and no model

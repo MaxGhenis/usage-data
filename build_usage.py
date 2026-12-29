@@ -33,7 +33,8 @@ Output schema (daily buckets unchanged; additive pricing/accounting metadata):
                 automated tokens, automated cost], ...]} ],
   "pricing": {note, models:[...], unpriced:[{client, model, tokens}]},
   "accounting": {codex:{unresolvedFiles, unresolvedTokens, legacyCacheOnlyTokens,
-                        closedFiles, estimatedTokens, returnedFiles}, claude:{closedFiles}},
+                        closedFiles, estimatedTokens, returnedFiles}, claude:{closedFiles},
+                 antigravity:{closedFiles, unreadFiles}},
   "leaderboards": {tokscale, straude}
 }
 """
@@ -113,7 +114,7 @@ def read_sessions(workers=4):
     """
     files, prompts = session_files(), prompt_files()
     history, claude, codex = prompts
-    may_open = set(openable(dict.fromkeys([*files["codex"], *files["claude"], *history, *claude, *codex])))
+    may_open = set(openable(dict.fromkeys([*sum(files.values(), []), *history, *claude, *codex])))
     sources = [paths for paths in (history + claude, codex) if paths]
     if not sources or any(may_open.isdisjoint(paths) for paths in sources):
         raise RuntimeError("no file with a client's prompts may be opened, so nothing is published")
@@ -460,7 +461,7 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
                             getattr(daily_usage, "claude_surcharges", {})
                             .get(day, {}).get(group, {}).get(model, 0.0)
                         )
-                    b = row[group][client]
+                    b = row[group][client if client in row[group] else "other"]
                     b["tokens"] += tokens
                     b["cost"] += cost
 
@@ -614,7 +615,7 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
             "input": v["input"],
             "cached": v["cached"],
             "output": v["output"],
-            **({"cacheWrite5m": v["cw5m"], "cacheWrite1h": v["cw1h"]} if "cw5m" in v else {}),
+            **{name: v[rate] for name, rate in (("cacheWrite5m", "cw5m"), ("cacheWrite1h", "cw1h")) if rate in v},
             "source": v["source"],
         }
         for k in PRICING
@@ -669,8 +670,8 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
             "modelsAsOf": today.isoformat(),
             "initialRates": {
                 model: {field: PRICING[model][field]
-                        for field in ("input", "cached", "output")}
-                for model in RATE_CHANGES
+                        for field in dict.fromkeys(["input", "cached", "output", *(f for _day, r in changes for f in r)])}
+                for model, changes in RATE_CHANGES.items()
             },
             "rateChanges": RATE_CHANGES,
             "unpriced": unpriced,

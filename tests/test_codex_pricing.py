@@ -76,7 +76,7 @@ def test_every_openai_row_is_checked_against_a_public_page():
     # gpt-5.3 is sold as gpt-5.3-codex, and codex-mini as codex-mini-latest.
     checked = [resolve_price(model) for model in OPENAI_PAGES]
     for tier, row in PRICING.items():
-        assert tier.startswith("claude-") or any(row is rates for rates in checked), tier
+        assert tier.startswith(("claude-", "gemini-")) or any(row is rates for rates in checked), tier
 
 
 @pytest.mark.parametrize("model,change,before,after", CHANGES)
