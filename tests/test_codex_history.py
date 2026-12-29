@@ -597,6 +597,14 @@ def test_a_fork_settled_before_its_first_request_bills_only_its_own(tmp_path, re
     assert sum(refresh(paths[1])[LATER]["automated"]["codex"][MODEL]) == 2005
 
 
+def test_a_request_without_a_day_does_not_make_a_history_that_the_page_refuses(tmp_path):
+    path = tmp_path / "a.jsonl"
+    lines = [metadata("a"), context(), token([100, 0, 1], [100, 0, 1], "")]
+    with pytest.raises(ValueError):
+        run(tmp_path, {path: (2, OLD)}, {path: (3, v3(lines))})
+    assert not (tmp_path / "codex_history.json").exists()
+
+
 def test_a_request_that_a_conversion_moved_to_another_day_counts_once(tmp_path, monkeypatch):
     monkeypatch.setattr(tool, "decode", plain_decoder)
     path, header = tmp_path / "sample.jsonl", [metadata("sample"), context()]

@@ -1631,10 +1631,10 @@ class DailyUsage(defaultdict):
                            "claude": {"closedFiles": 0}}
 
 
-def _load_codex_index(settled=()):
+def _load_codex_index(settled={}):
     """{thread: its rows} of the runs that codex_index.py counted: [day, model, group, vector].
 
-    Threads in ``settled`` are left out: the settled history has their requests.
+    Threads that ``settled`` has counted are left out: the settled history has their requests.
 
     The public file holds their sum, the private one names the threads. One
     without the other, or two that don't match, stop the build.
@@ -1655,11 +1655,18 @@ def _load_codex_index(settled=()):
             total[day, model, group] = [a + b for a, b in zip(total[day, model, group], vector)]
     if sorted([*key, vector] for key, vector in total.items()) != sorted(index["rows"]):
         raise ValueError("codex_index.json is not the sum of its threads")
-    return {thread: rows for thread, rows in threads.items() if thread not in settled}
+    return {thread: rows for thread, rows in threads.items() if not (thread in settled and _is_counted(settled[thread]))}
+
+
+def _is_counted(total):
+    """Whether the settled history has any use of a thread. After a reset its total isn't known (None)."""
+    return total is None or any(total)
 
 
 def _is_indexed(path, result, indexed):
     """Whether a session file belongs to a thread that the index counts, by any id in its name or by its first line."""
+    if "_settled" in result and _is_counted(result["_settled"]):
+        return False    # a thread of the settled history, whatever its copied lines say
     named = {found.group() for found in _UUID.finditer(Path(path).stem)}
     return bool({*named, (result.get("meta") or {}).get("session_id")} & indexed.keys())
 

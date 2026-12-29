@@ -243,18 +243,26 @@ def test_a_later_run_does_not_replace_what_it_cannot_check(place, trouble):
     assert {f: f.read_bytes() for f in (public, private) if f.exists()} == before
 
 
+@pytest.fixture
+def settle(place, monkeypatch):
+    """The settled history with these threads: {thread: its counters, or None after a reset}, 750 tokens in all."""
+    def write(threads):
+        private = json.dumps(threads)
+        (place.root / "settled.json").write_text(private)
+        history = {"rows": [["2026-09-05", SOL, "automated", False, [400, 0, 0, 300, 50]]],
+                   "stamp": {"settled_sha256": hashlib.sha256(private.encode()).hexdigest(), "unresolved_files": 0,
+                             "unresolved": {}, "legacy": 0, "tokens": {"september": {"2026-09": 750}}}}
+        monkeypatch.setattr(extract, "CODEX_HISTORY", place.root / "codex_history.json")
+        extract.CODEX_HISTORY.write_text(json.dumps(history))
+    return write
+
+
 @pytest.mark.parametrize("returns", [False, True])
-def test_a_thread_of_the_settled_history_leaves_the_index(place, monkeypatch, returns):
+def test_a_thread_of_the_settled_history_leaves_the_index(place, settle, returns):
     """September's scan cache knows the requests of some of these threads. Both files name them."""
     place.index(run(1), run(2, 400))
     place.run(name(1), name(2))
-    private = json.dumps({name(1): [700, 300, 50], name(3): [10, 0, 0]})
-    (place.root / "settled.json").write_text(private)
-    history = {"rows": [["2026-09-05", SOL, "automated", False, [400, 0, 0, 300, 50]]],
-               "stamp": {"settled_sha256": hashlib.sha256(private.encode()).hexdigest(), "unresolved_files": 0,
-                         "unresolved": {}, "legacy": 0, "tokens": {"september": {"2026-09": 750}}}}
-    monkeypatch.setattr(extract, "CODEX_HISTORY", place.root / "codex_history.json")
-    extract.CODEX_HISTORY.write_text(json.dumps(history))
+    settle({name(1): [700, 300, 50], name(3): [10, 0, 0]})
     if returns:     # and goes on: only what is new counts, from the file
         place.session(name(1), name(1), [700, 300, 50], [800, 300, 50])
         place.session(name(2), name(2), [900, 0, 0])
@@ -263,6 +271,25 @@ def test_a_thread_of_the_settled_history_leaves_the_index(place, monkeypatch, re
     assert total(daily) == 750 + 400 + 100 * returns
     assert daily.accounting["codex"]["estimatedTokens"] == 400
     assert daily.accounting["codex"]["returnedFiles"] == returns
+
+
+@pytest.mark.parametrize("known,indexed", [([0, 0, 0], 400), ([10, 0, 0], 0), (None, 0)])
+def test_only_a_thread_with_use_leaves_the_index(place, settle, known, indexed):
+    place.index(run(1, 400))
+    place.run(name(1))
+    settle({name(1): known})
+    assert total(place.read()) == 750 + indexed
+    place.session(name(1), name(1), [900, 0, 0])
+    assert total(place.read()) == 750 + (indexed or (0 if known is None else 890))
+
+
+def test_a_settled_helper_counts_its_new_work_even_if_it_begins_with_an_indexed_parent(place, settle):
+    place.index(run(1, 100))
+    place.run(name(1))
+    settle({name(2): [50, 0, 0]})
+    place.session(name(2), name(1), [50, 0, 0], [75, 0, 0])
+    daily = place.read()
+    assert total(daily) == 750 + 100 + 25 and daily.accounting["codex"]["returnedFiles"] == 0
 
 
 def test_the_refresh_adds_the_file_and_the_page_says_so(place, monkeypatch):

@@ -342,7 +342,8 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
                    "two classes": sum(n > 1 for n in seen.values()), "no class": len(wanted - seen.keys())})
     for (day, model, group, long), v in rows.items():
         if (group not in ("human", "automated") or not re.fullmatch(r"[a-zA-Z0-9_.-]+", model)
-                or x._UUID.search(model) or model in names or model in wanted or x._utc_day(day) != day):
+                or x._UUID.search(model) or model in names or model in wanted
+                or date.fromisoformat(day).isoformat() != day):
             raise ValueError("unsafe public fields")
         add(report["file"], day, model, v, x.LONG_CONTEXT_INPUT_THRESHOLD + 1 if long else None)
     errors["months of the file whose classes do not add up"] = check_parts(report["file"], *classes.values())
