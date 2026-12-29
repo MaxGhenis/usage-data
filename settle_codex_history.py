@@ -120,6 +120,10 @@ def entries(result):
                 yield day, model, vector, None
 
 
+def has_use(result):
+    return any(sum(e[2]) for e in chain(result.get("token_stream", []), entries(result)))
+
+
 def add(table, day, model, vector, size):
     row = table.setdefault(day[:7], {"tokens": 0, "cost": 0.0})
     row["tokens"] += sum(vector)
@@ -286,7 +290,9 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
     del current, scans
     # None on the machine this was made for. What such a file has lost or moved, nobody can tell.
     errors["archives that are not the file seen before"] = stats["archive_differs"]
-    errors["threads with two names"] = sum(len(v) > 1 and not v.isdisjoint(wanted) for v in names.values())
+    # Codex can put a thread in two files. Only one of them may have use, or the thread could count twice.
+    used = {Path(p).stem for p, r in joint.items() if has_use(r)}
+    errors["threads with two names"] = sum(len(v & used) > 1 and not v.isdisjoint(wanted) for v in names.values())
     for path, r in joint.items():
         stem = Path(path).stem
         if kinds.get(stem) == "september":
@@ -333,7 +339,8 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
         for day, _, v, _ in tail:
             expected[day] = expected.get(day, 0) + sum(v)
         inconsistent += days != expected
-        totals[thread] = None if any(e[4] for e in stream) else total
+        if thread not in totals or has_use(r):  # an empty second file must not hide the first one's total
+            totals[thread] = None if any(e[4] for e in stream) else total
         uncertain += bool(reasons)
         sessions.append(dict(stem=stem, thread=thread, days=days, tokens=sum(days.values()),
                              cost=cost, reasons=reasons, **{"class": kind}))

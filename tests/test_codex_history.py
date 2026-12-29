@@ -208,6 +208,25 @@ def test_refuses_bad_publication(tmp_path, error, monkeypatch):
         assert report["published"] and (tmp_path / "sessions.json").exists()
 
 
+@pytest.mark.parametrize("empty", ["first", "second"])
+@pytest.mark.parametrize("source", ["archive", "september"])
+def test_a_thread_in_two_files_counts_once_if_one_of_them_is_empty(tmp_path, refresh, monkeypatch, empty, source):
+    monkeypatch.setattr(tool, "decode", plain_decoder)
+    thread, files = NAME[-36:], [tmp_path / f"{NAME}.jsonl", tmp_path / f"{NAME}_{NAME[-36:-1]}9.jsonl"]
+    bare, used = files if empty == "first" else files[::-1]
+    header = [metadata(thread), context()]
+    lines = [*header, *counters([[100, 0, 1]], DAY)[0]]
+    if source == "archive":
+        run(tmp_path, {used: (2, OLD), bare: (2, {})}, {}, {archive(used, lines), archive(bare, header)})
+    else:
+        run(tmp_path, {used: (2, OLD), bare: (2, {})}, {used: (3, v3(lines)), bare: (3, v3(header))})
+    assert json.loads((tmp_path / "settled.json").read_text()) == {thread: [100, 0, 1]}
+    settled = refresh()
+    assert sum(settled[DAY]["automated"]["codex"][MODEL]) == 101
+    scan(used, lines)       # and not once more when it comes back
+    assert refresh(used)[DAY] == settled[DAY]
+
+
 def test_a_refusal_takes_away_an_earlier_file(tmp_path):
     saved = {"sample.jsonl": (3, fixture("sample"))}
     run(tmp_path, {"sample.jsonl": (2, OLD)}, saved)
