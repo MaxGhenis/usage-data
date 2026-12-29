@@ -303,7 +303,7 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
             add(unresolved[side], x._utc_day(ts), model, vector, size)
 
     say(f"Reconciling {len(wanted)} old sessions with {len(live)} live rows")
-    totals, sessions, rows = defaultdict(dict), [], defaultdict(lambda: [0] * x.N_FIELDS)
+    totals, sessions, rows = {}, [], defaultdict(lambda: [0] * x.N_FIELDS)
     uncertain = legacy = inconsistent = 0
     for path, r in x.reconcile_codex_results(joint, audit=audit).values():
         if path in live:
@@ -339,7 +339,9 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
         for day, _, v, _ in tail:
             expected[day] = expected.get(day, 0) + sum(v)
         inconsistent += days != expected
-        totals[thread][stem] = None if any(e[4] for e in stream) else total
+        key = x._settled_key(stem, thread, meta) or thread
+        if key not in totals or stem in used:
+            totals[key] = None if any(total) and any(e[4] for e in stream) else total
         uncertain += bool(reasons)
         sessions.append(dict(stem=stem, thread=thread, days=days, tokens=sum(days.values()),
                              cost=cost, reasons=reasons, **{"class": kind}))
@@ -362,10 +364,7 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
                  unresolved_files=uncertain, legacy=legacy)
     history = dict(stamp=stamp, rows=[[*key, v] for key, v in sorted(rows.items())])
     private(out / "sessions.json", sessions)
-    # A thread has the total of its file with use. If it has two files, each has its own as well, because either can go on.
-    settled = {thread: files[max(files, key=used.__contains__)] for thread, files in totals.items()}
-    settled.update((stem, total) for files in totals.values() if len(files) > 1 for stem, total in files.items())
-    private(out / "settled.json", [settled])
+    private(out / "settled.json", [totals])
     stamp["settled_sha256"] = digest(out / "settled.json")
     (out / "report.json").write_text(json.dumps({**report, "stamp": stamp}, indent=2))
     say(stamp["sessions"])

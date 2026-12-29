@@ -226,7 +226,9 @@ after September's cache was saved, 51 million tokens, isn't counted.
 When a session returns, only increases beyond its saved total count. Where only
 daily amounts survived, that total is an estimate. A reset makes the cutoff
 ambiguous, so a returning session with a known reset is left out and reported as
-unresolved.
+unresolved, unless nothing of it was counted before. When Codex reverts a thread,
+it goes on in a second file. Each file has its own total, and one that wasn't
+settled counts from its own start.
 
 ### Known gaps in the Codex counts
 

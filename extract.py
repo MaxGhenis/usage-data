@@ -1631,10 +1631,10 @@ class DailyUsage(defaultdict):
                            "claude": {"closedFiles": 0}}
 
 
-def _load_codex_index(settled={}):
+def _load_codex_index(settled=()):
     """{thread: its rows} of the runs that codex_index.py counted: [day, model, group, vector].
 
-    Threads that ``settled`` has counted are left out: the settled history has their requests.
+    Threads in ``settled`` are left out: the settled history has their requests.
 
     The public file holds their sum, the private one names the threads. One
     without the other, or two that don't match, stop the build.
@@ -1655,11 +1655,11 @@ def _load_codex_index(settled={}):
             total[day, model, group] = [a + b for a, b in zip(total[day, model, group], vector)]
     if sorted([*key, vector] for key, vector in total.items()) != sorted(index["rows"]):
         raise ValueError("codex_index.json is not the sum of its threads")
-    return {thread: rows for thread, rows in threads.items() if not (thread in settled and _is_counted(settled[thread]))}
+    return {thread: rows for thread, rows in threads.items() if thread not in settled}
 
 
 def _is_counted(total):
-    """Whether the settled history has any use of a thread. After a reset its total isn't known (None)."""
+    """Whether the settled history has any use of a file. After a reset its total isn't known (None)."""
     return total is None or any(total)
 
 
@@ -1740,12 +1740,12 @@ def _codex_thread(stem, meta):
 def _add_codex_history(results, daily):
     """Add the public vectors and mark any returning files before reconciliation.
 
-    Returns the results that still count from the cache, and the settled threads.
+    Returns the results that still count from the cache, and the threads that the history counts.
     """
     try:
         history = json.loads(CODEX_HISTORY.read_text())
     except FileNotFoundError:
-        return results, {}
+        return results, set()
     stamp = history["stamp"]
     private = CACHE_DB.with_name("settled.json").read_bytes()
     if hashlib.sha256(private).hexdigest() != stamp["settled_sha256"]:
@@ -1769,15 +1769,27 @@ def _add_codex_history(results, daily):
         daily.codex_costs[day][group][model] += cost_usd(model, vector, day, size)
     if tokens != sum(sum(months.values()) for months in stamp["tokens"].values()):
         raise ValueError("incomplete Codex history")
+    threads = {key.split("_")[0] for key in settled}
+    counted = {key.split("_")[0] for key, total in settled.items() if _is_counted(total)}
     live = {}
     for path, result in results.items():
         if result["_cache"]["algo"] >= CODEX_HISTORY_VERSION:
-            stem = Path(path).stem
-            thread = _codex_thread(stem, result.get("meta", {}))
-            if thread in settled:   # a thread in two files has a total for each of them too
-                result = dict(result, _settled=settled.get(stem, settled[thread]))
+            meta = result.get("meta", {})
+            thread = _codex_thread(Path(path).stem, meta)
+            key = _settled_key(Path(path).stem, thread, meta)
+            if thread in threads and key in (None, *settled):
+                result = dict(result, _settled=settled.get(key))
             live[path] = result
-    return live, settled
+    return live, counted
+
+
+def _settled_key(stem, thread, meta):
+    """What settled.json calls a file: its thread, or <thread>_<file id> after a revert, which begins a file of its own.
+
+    None for a file after a revert whose name doesn't show its id. It could be a settled one or a new one.
+    """
+    file = _codex_file_id(stem, {**meta, "session_id": thread})
+    return file and (thread if file == thread else f"{thread}_{file}")
 
 
 def session_files():

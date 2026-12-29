@@ -283,6 +283,13 @@ def test_only_a_thread_with_use_leaves_the_index(place, settle, known, indexed):
     assert total(place.read()) == 750 + (indexed or (0 if known is None else 890))
 
 
+def test_a_thread_whose_use_is_in_its_second_file_leaves_the_index(place, settle):
+    place.index(run(1, 400))
+    place.run(name(1))
+    settle({name(1): [0, 0, 0], f"{name(1)}_{name(9)}": [300, 0, 10]})
+    assert total(place.read()) == 750
+
+
 def test_a_settled_helper_counts_its_new_work_even_if_it_begins_with_an_indexed_parent(place, settle):
     place.index(run(1, 100))
     place.run(name(1))

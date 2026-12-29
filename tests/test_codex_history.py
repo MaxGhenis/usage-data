@@ -221,7 +221,7 @@ def test_a_thread_in_two_files_counts_once_if_one_of_them_is_empty(tmp_path, ref
     else:
         run(tmp_path, {used: (2, OLD), bare: (2, {})}, {used: (3, v3(lines)), bare: (3, v3(header))})
     assert json.loads((tmp_path / "settled.json").read_text()) == {
-        thread: [100, 0, 1], used.stem: [100, 0, 1], bare.stem: [0, 0, 0]}
+        extract._settled_key(used.stem, thread, {}): [100, 0, 1], extract._settled_key(bare.stem, thread, {}): [0, 0, 0]}
     settled = refresh()
     assert sum(settled[DAY]["automated"]["codex"][MODEL]) == 101
     scan(used, lines)       # and not once more when it comes back
@@ -231,6 +231,46 @@ def test_a_thread_in_two_files_counts_once_if_one_of_them_is_empty(tmp_path, ref
     assert sum(refresh(used)[LATER]["automated"]["codex"][MODEL]) == 31
     scan(bare, [*header, *counters([[30, 0, 1]], LATER)[0]])
     assert sum(refresh(used, bare)[LATER]["automated"]["codex"][MODEL]) == 31 + 31
+
+
+def reverted(thread, base, end, day):
+    """The first line of the file in which Codex goes on after a revert: it copies nothing and names the file before it."""
+    line = metadata(thread, ts=day + "T00:00:00Z")
+    line["payload"]["history_base"] = {"thread_id": base, "end_ordinal_exclusive": end}
+    return line
+
+
+@pytest.mark.parametrize("known", ["new", "live and empty", "settled"])
+def test_a_file_after_a_revert_counts_from_its_own_start(tmp_path, refresh, monkeypatch, known):
+    monkeypatch.setattr(tool, "decode", plain_decoder)
+    thread, first, second = NAME[-36:], tmp_path / f"{NAME}.jsonl", tmp_path / f"{NAME}_{NAME[-36:-1]}9.jsonl"
+    made, head = [metadata(thread), context(), *counters([[200, 0, 4]], DAY)[0]], [reverted(thread, thread, 0, LATER), context()]
+    old, saved, packed = {first: (2, OLD)}, {first: (3, v3(made))}, set()
+    if known == "live and empty":   # with September's row alone, the tool refuses a thread that is live too
+        saved, packed = {}, {archive(first, made)}
+        old[second] = (5, extract.scan_codex_file(str(second), map(json.dumps, head)))
+    if known == "settled":
+        old[second], saved[second] = (2, {}), (3, v3(head))
+    run(tmp_path, old, saved, packed)
+    scan(second, [*head, *counters([[30, 0, 1]], LATER)[0]])
+    after = refresh(second)
+    assert sum(after[DAY]["automated"]["codex"][MODEL]) == 204
+    assert sum(after[LATER]["automated"]["codex"][MODEL]) == 31
+
+
+def test_a_file_after_a_revert_is_left_out_if_its_name_does_not_say_which(tmp_path, refresh):
+    thread, first, odd = NAME[-36:], tmp_path / f"{NAME}.jsonl", tmp_path / "backup.jsonl"
+    run(tmp_path, {first: (2, OLD)}, {first: (3, v3([metadata(thread), context(), *counters([[200, 0, 4]], DAY)[0]]))})
+    scan(odd, [reverted(thread, thread, 0, LATER), context(), *counters([[30, 0, 1]], LATER)[0]])
+    after = refresh(odd)
+    assert sum(after[DAY]["automated"]["codex"][MODEL]) == 204 and not sum(after[LATER]["automated"]["codex"][MODEL])
+    assert after.accounting["codex"]["unresolvedTokens"] == 31
+
+
+def test_a_thread_without_use_but_with_a_zero_counter_is_not_settled(tmp_path):
+    path = tmp_path / f"{NAME}.jsonl"
+    run(tmp_path, {path: (2, {})}, {path: (3, v3([metadata(NAME[-36:]), context(), token([0, 0, 0], [0, 0, 0])]))})
+    assert json.loads((tmp_path / "settled.json").read_text()) == {NAME[-36:]: [0, 0, 0]}
 
 
 def test_an_empty_settled_file_takes_nothing_from_the_thread_after_a_reset(tmp_path, refresh):
