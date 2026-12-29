@@ -1,0 +1,145 @@
+"""Count Codex runs whose session files are gone, from Codex's own index.
+
+Codex keeps one number per thread in ``state_5.sqlite``: ``tokens_used``, all
+input (repeated input included) plus output. It stays when the session file is
+deleted. Run this by hand, once for each batch of deleted files:
+
+    python3 codex_index.py CHOSEN OUT CACHE [CACHE ...] -- STATE [STATE ...]
+
+``CHOSEN`` is a JSON list of the threads that may be counted. Threads that one
+of the scan caches knows are left out, because the page has them already.
+
+``OUT/codex_index.json`` holds totals by day, model and kind, and is public.
+``OUT/indexed-threads.json`` names the threads. It is private: put it beside the
+scan cache before the public file goes live. If one of their files comes back,
+extract.py leaves it out, so nothing counts twice.
+
+What the index doesn't say is estimated: how much of the input was repeated,
+from the last counters of the runs in the caches, model by model, and on which
+of its days a thread that ran past midnight (UTC) used how much, by the time.
+"""
+
+import hashlib
+import json
+import re
+import sqlite3
+import sys
+from collections import defaultdict
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import extract as x
+
+ENOUGH = 1000  # runs of one model for a mix of its own; below that, of its tier
+TIERS = "sol", "astra", "terra", "luna"
+
+
+def _open(path):
+    return closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=60))
+
+
+def tier(model):
+    return next((t for t in TIERS if re.search(rf"-{t}\b", model)), model)
+
+
+def read_caches(paths):
+    """(every thread that a cache knows, {model: [runs, input, repeated input, output]})."""
+    known, mixes = set(), defaultdict(lambda: [0] * 4)
+    for path in paths:
+        with _open(path) as con:
+            for stem, text in con.execute("SELECT stem, result FROM files WHERE client = 'codex'"):
+                result = json.loads(text)
+                named = x._UUID.search(stem)
+                known |= {t for t in (named and named.group(), result.get("meta", {}).get("session_id")) if t}
+                stream = result.get("token_stream")
+                if stream:
+                    total = stream[-1][2]
+                    for i, n in enumerate((1, total[0] - total[1], total[1], total[2])):
+                        mixes[stream[-1][1]][i] += n
+    return known, mixes
+
+
+def read_index(paths):
+    """{thread: (tokens, model, first second, last second, whether it ran on its own)}."""
+    threads = {}
+    for path in paths:
+        with _open(path) as con:
+            for thread, tokens, model, begun, ended, source in con.execute(
+                    "SELECT id, tokens_used, model, created_at, updated_at, source FROM threads"):
+                threads[thread] = (tokens or 0, model, begun, max(begun, ended or begun),
+                                   source != "vscode")
+    return threads
+
+
+def split(tokens, parts):
+    """Whole numbers in these proportions that add up to exactly ``tokens``."""
+    whole, out, given, so_far = sum(parts), [], 0, 0
+    for part in parts:
+        so_far += part
+        upto = tokens * so_far // whole
+        out.append(upto - given)
+        given = upto
+    return out
+
+
+def days(begun, ended):
+    """{UTC day: seconds} of a thread, at least one second."""
+    out, at = {}, datetime.fromtimestamp(begun, timezone.utc)
+    end = datetime.fromtimestamp(max(ended, begun + 1), timezone.utc)
+    while at < end:
+        night = at.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(1)
+        out[at.date().isoformat()] = int((min(end, night) - at).total_seconds())
+        at = night
+    return out
+
+
+def count(threads, chosen, known, mixes):
+    """(rows, stamp, the threads counted)."""
+    tiers = defaultdict(lambda: [0] * 4)
+    for model, mix in mixes.items():
+        for i, n in enumerate(mix):
+            tiers[tier(model)][i] += n
+    cells, counted, skipped = defaultdict(int), [], defaultdict(int)
+    for thread in sorted(set(chosen)):
+        tokens, model, begun, ended, own = threads.get(thread, (0, None, 0, 0, True))
+        why = ("not in the index" if thread not in threads else "no tokens" if not tokens
+               else "known already" if thread in known else "no model" if not model
+               else "no runs to compare" if not tiers[tier(model)][0] else None)
+        if why:
+            skipped[why] += 1
+            continue
+        counted.append(thread)
+        parts = days(begun, ended)
+        for day, n in zip(parts, split(tokens, list(parts.values()))):
+            cells[day, model, "automated" if own else "human"] += n
+    rows, used = [], {}
+    for (day, model, group), tokens in sorted(cells.items()):
+        mix = mixes[model] if mixes.get(model, [0])[0] >= ENOUGH else tiers[tier(model)]
+        used[model] = mix
+        fresh, repeated, output = split(tokens, mix[1:])
+        if tokens:
+            rows.append([day, model, group, [fresh, 0, 0, repeated, output]])
+    return rows, {"threads": len(counted), "tokens": sum(sum(r[3]) for r in rows),
+                  "skipped": dict(skipped),
+                  "mix": {m: [round(n / sum(v[1:]), 4) for n in v[1:]] for m, v in sorted(used.items())},
+                  "mix_runs": {m: v[0] for m, v in sorted(used.items())}}, counted
+
+
+def main(chosen, out, caches, states, made):
+    known, mixes = read_caches(caches)
+    rows, stamp, counted = count(read_index(states), json.loads(Path(chosen).read_text()), known, mixes)
+    private = json.dumps(counted).encode()
+    stamp |= {"made": made, "threads_sha256": hashlib.sha256(private).hexdigest()}
+    out = Path(out)
+    (out / "indexed-threads.json").write_bytes(private)
+    (out / "indexed-threads.json").chmod(0o600)
+    lines = ",\n".join(json.dumps(r) for r in rows)
+    (out / "codex_index.json").write_text(f'{{"stamp": {json.dumps(stamp)},\n"rows": [\n{lines}\n]}}\n')
+    return stamp
+
+
+if __name__ == "__main__":
+    cut = sys.argv.index("--")
+    print(json.dumps(main(sys.argv[1], sys.argv[2], sys.argv[3:cut], sys.argv[cut + 1:],
+                          datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")), indent=1))

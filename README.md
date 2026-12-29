@@ -112,6 +112,16 @@ content, no file paths, no project names.
   For days whose transcripts rotated before the cache existed,
   `claude_history_seed.json` carries the Logpile ledger's deduplicated daily
   totals; per day, whichever source knows more tokens wins wholesale.
+- **Codex runs whose session files are gone.** Codex keeps one number per thread
+  in its own index (`state_5.sqlite`), all input plus output, and keeps it when
+  the session file is deleted. `codex_index.py` turned those numbers into
+  `codex_index.json`, by hand and once for a batch of deleted files.
+  `accounting.codex.estimatedTokens` says how many tokens that is. The number of
+  tokens is Codex's own. Estimated are the share of repeated input, taken from
+  the runs of the same model that still have their counters, and the days of
+  threads that ran past midnight (UTC). Without request sizes, long requests
+  cost the ordinary rate. A thread that the scan cache knows isn't in the file,
+  and should a session file come back, it isn't counted again.
 - **Coverage:** `~/.codex{,-2,-3,-4}/{sessions,archived_sessions}`, the same
   two folders anywhere under `~/.subfleet/lanes/codex-*`, OpenClaw codex
   homes, and `~/.claude/projects` (including `subagents/` transcripts).
@@ -247,6 +257,8 @@ uv run --no-project --with pytest --with hypothesis python -m pytest -q
   files, also in random sequences, and only new and changed files are read.
 - `tests/test_access.py`: closed files are never opened, are counted, and keep
   an earlier result; without rules that work, nothing is opened or written.
+- `tests/test_codex_index.py`: runs without a session file add up to exactly
+  what Codex's index says, count once, and name no thread in public.
 - `tests/test_accounting_properties.py`: every billed Claude request is
   counted exactly once at its billed vector, per-day totals equal the sum
   over unique requests, the result is independent of file order, and no model

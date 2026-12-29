@@ -73,6 +73,7 @@ cache.
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import multiprocessing
 import os
@@ -94,6 +95,7 @@ TRACKER_DIR = Path(__file__).resolve().parent
 CACHE_DB = TRACKER_DIR / "scan-cache.sqlite"
 LOGPILE_DB = HOME / "logpile" / "logpile.db"
 SEED_PATH = TRACKER_DIR / "claude_history_seed.json"
+CODEX_INDEX = TRACKER_DIR / "codex_index.json"
 
 CODEX_ROOTS = [
     home_dir / sub
@@ -1583,12 +1585,44 @@ class DailyUsage(defaultdict):
         self.codex_costs = defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
         self.claude_surcharges = defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
         self.accounting = {"codex": {"unresolvedFiles": 0, "unresolvedTokens": 0,
-                                     "legacyCacheOnlyTokens": 0, "closedFiles": 0},
+                                     "legacyCacheOnlyTokens": 0, "closedFiles": 0,
+                                     "estimatedTokens": 0},
                            "claude": {"closedFiles": 0}}
 
 
-def aggregate_codex(results, daily, origin_map):
+def _add_codex_index(daily):
+    """Add the runs that codex_index.py counted, and return their threads.
+
+    Their session files are gone. Should one come back, it must not count again,
+    so the public file works only with the private list of threads made with it.
+    """
+    try:
+        index = json.loads(CODEX_INDEX.read_text())
+    except FileNotFoundError:
+        return frozenset()
+    private = CACHE_DB.with_name("indexed-threads.json").read_bytes()
+    if hashlib.sha256(private).hexdigest() != index["stamp"]["threads_sha256"]:
+        raise ValueError("indexed-threads.json was not made with this codex_index.json")
+    tokens = 0
+    for day, model, group, vector in index["rows"]:
+        if (len(vector) != N_FIELDS or any(type(n) is not int or n < 0 for n in vector)
+                or group not in ("human", "automated") or _utc_day(day) != day):
+            raise ValueError("invalid row in codex_index.json")
+        tokens += sum(vector)
+        bucket = daily[day][group]["codex"][model]
+        for i, n in enumerate(vector):
+            bucket[i] += n
+        daily.codex_costs[day][group][model] += cost_usd(model, vector, day)
+    if tokens != index["stamp"]["tokens"]:
+        raise ValueError("codex_index.json is incomplete")
+    daily.accounting["codex"]["estimatedTokens"] = tokens
+    return frozenset(json.loads(private))
+
+
+def aggregate_codex(results, daily, origin_map, counted=frozenset()):
     """Price reconciled requests before adding them to existing daily buckets.
+
+    ``counted`` names threads that are in the totals already (_add_codex_index).
 
     The returned per-file results support private reconciliation audits;
     only aggregate uncertainty counts are exposed by the build.
@@ -1597,6 +1631,9 @@ def aggregate_codex(results, daily, origin_map):
     accounting = getattr(daily, "accounting", {}).get("codex")
     costs = getattr(daily, "codex_costs", None)
     for path, result in reconciled.values():
+        named = _UUID.search(Path(path).stem)
+        if (named.group() if named else (result.get("meta") or {}).get("session_id")) in counted:
+            continue
         origin = _codex_origin(Path(path).stem, result.get("meta"), origin_map)
         cache = result.get("_cache", {})
         cache_only = cache.get("present") is False
@@ -1648,7 +1685,7 @@ def _extract_daily(files, may_open, workers):
         con, "codex", files["codex"], scan_codex_file, workers,
         algo=CODEX_SCAN_ALGO, may_open=may_open, closed=closed["codex"],
     )
-    aggregate_codex(codex_results, daily, origin_map)
+    aggregate_codex(codex_results, daily, origin_map, _add_codex_index(daily))
     claude_results = _scan_with_cache(
         con, "claudecode", files["claude"], scan_claude_file, workers,
         algo=CLAUDE_SCAN_ALGO, may_open=may_open, closed=closed["claude"],

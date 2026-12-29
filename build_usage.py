@@ -33,7 +33,7 @@ Output schema (daily buckets unchanged; additive pricing/accounting metadata):
                 automated tokens, automated cost], ...]} ],
   "pricing": {note, models:[...], unpriced:[{client, model, tokens}]},
   "accounting": {codex:{unresolvedFiles, unresolvedTokens, legacyCacheOnlyTokens,
-                        closedFiles}, claude:{closedFiles}},
+                        closedFiles, estimatedTokens}, claude:{closedFiles}},
   "leaderboards": {tokscale, straude}
 }
 """
@@ -670,7 +670,8 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
         },
         "accounting": getattr(daily_usage, "accounting", {
             "codex": {"unresolvedFiles": 0, "unresolvedTokens": 0,
-                      "legacyCacheOnlyTokens": 0, "closedFiles": 0},
+                      "legacyCacheOnlyTokens": 0, "closedFiles": 0,
+                      "estimatedTokens": 0},
             "claude": {"closedFiles": 0},
         }),
         "leaderboards": leaderboards,
