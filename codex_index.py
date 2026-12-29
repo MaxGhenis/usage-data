@@ -6,15 +6,14 @@ deleted. Run this by hand, after session files were deleted:
 
     python3 codex_index.py CHOSEN OUT CACHE [OLDER ...] -- STATE [STATE ...]
 
-``CHOSEN`` is a JSON list of all threads that may be counted, those of earlier
-runs included. It stops if one that ``OUT`` has already would be lost. Threads
-that ``CACHE``, the page's scan cache, knows are left out, because the page has
-them already. ``OLDER`` caches only help with the estimates.
+``CHOSEN`` is a JSON list of the threads that may be counted. Those that ``OUT``
+has already stay. New ones that ``CACHE``, the page's scan cache, knows are left
+out, because the page has them. ``OLDER`` caches only help with the estimates.
 
 ``OUT/codex_index.json`` holds totals by day, model and kind, and is public.
-``OUT/indexed-threads.json`` names the threads and their tokens. It is private:
-put it beside the scan cache before the public file goes live. If one of their
-files comes back, extract.py adds only what goes beyond those tokens.
+``OUT/indexed-threads.json`` has the same thread by thread. It is private: put it
+beside the scan cache before the public file goes live. If the file of a thread
+comes back, extract.py takes the one of the two that knows more tokens.
 
 What the index doesn't say is estimated: the shares of input, repeated input and
 output, from the last counters of the runs in the caches, model by model, and on
@@ -58,8 +57,8 @@ def read_caches(paths):
                 stream = result.get("token_stream")
                 if stream:      # a thread in several files or caches counts once, with its longest history
                     thread, total = x._codex_thread(stem, result.get("meta")), stream[-1][2]
-                    last[thread] = max(last.get(thread, ([],)), (total, stream[-1][1] or ""))
-    for total, model in last.values():
+                    last[thread] = max(last.get(thread, (0,)), (len(stream), total, stream[-1][1] or ""))
+    for _length, total, model in last.values():
         for i, n in enumerate((1, total[0] - total[1], total[1], total[2])):
             mixes[model][i] += n
     return known, mixes
@@ -103,12 +102,12 @@ def days(begun, ended):
 
 
 def count(threads, chosen, known, mixes):
-    """(rows, stamp, {thread counted: its tokens})."""
+    """({thread: its rows [day, model, kind, tokens]}, stamp)."""
     tiers = defaultdict(lambda: [0] * 4)
     for model, mix in mixes.items():
         for i, n in enumerate(mix):
             tiers[tier(model)][i] += n
-    cells, counted, skipped = defaultdict(int), {}, defaultdict(int)
+    counted, skipped, used = {}, defaultdict(int), {}
     for thread in sorted(set(chosen)):
         tokens, model, begun, ended, own = threads.get(thread, (0, None, 0, 0, True))
         why = ("not in the index" if thread not in threads else "no tokens" if not tokens
@@ -117,37 +116,37 @@ def count(threads, chosen, known, mixes):
         if why:
             skipped[why] += 1
             continue
-        counted[thread] = tokens
-        parts = days(begun, ended)
+        mix = used[model] = mixes[model] if mixes.get(model, [0])[0] >= ENOUGH else tiers[tier(model)]
+        parts, counted[thread] = days(begun, ended), []
         for day, n in zip(parts, split(tokens, list(parts.values()))):
-            cells[day, model, "automated" if own else "human"] += n
-    rows, used = [], {}
-    for (day, model, group), tokens in sorted(cells.items()):
-        mix = mixes[model] if mixes.get(model, [0])[0] >= ENOUGH else tiers[tier(model)]
-        used[model] = mix
-        fresh, repeated, output = split(tokens, mix[1:])
-        if tokens:
-            rows.append([day, model, group, [fresh, 0, 0, repeated, output]])
-    return rows, {"threads": len(counted), "tokens": sum(sum(r[3]) for r in rows),
-                  "skipped": dict(skipped),
-                  "mix": {m: [round(n / sum(v[1:]), 4) for n in v[1:]] for m, v in sorted(used.items())},
-                  "mix_runs": {m: v[0] for m, v in sorted(used.items())}}, counted
+            fresh, repeated, output = split(n, mix[1:])
+            if n:
+                counted[thread].append([day, model, "automated" if own else "human", [fresh, 0, 0, repeated, output]])
+    return counted, {"skipped": dict(skipped),
+                     "mix": {m: [round(n / sum(v[1:]), 4) for n in v[1:]] for m, v in sorted(used.items())},
+                     "mix_runs": {m: v[0] for m, v in sorted(used.items())}}
 
 
 def main(chosen, out, caches, states, made):
     known, mixes = read_caches(caches)
-    rows, stamp, counted = count(read_index(states), json.loads(Path(chosen).read_text()), known, mixes)
-    out = Path(out)
-    if (out / "indexed-threads.json").exists():
-        lost = set(json.loads((out / "indexed-threads.json").read_text())) - set(counted) - known
-        if lost:
-            raise SystemExit(f"{len(lost)} threads that are counted now would be lost; CHOSEN must name them too")
-    private = json.dumps(counted).encode()
-    stamp = {**stamp, "made": made, "threads_sha256": hashlib.sha256(private).hexdigest()}
-    (out / "indexed-threads.json").write_bytes(private)
-    (out / "indexed-threads.json").chmod(0o600)
-    lines = ",\n".join(json.dumps(r) for r in rows)
-    (out / "codex_index.json").write_text(f'{{"stamp": {json.dumps(stamp)},\n"rows": [\n{lines}\n]}}\n')
+    counted, stamp = count(read_index(states), json.loads(Path(chosen).read_text()), known, mixes)
+    private = Path(out) / "indexed-threads.json"
+    if private.exists():
+        tokens = lambda rows: sum(sum(row[3]) for row in rows)
+        for thread, rows in json.loads(private.read_text()).items():
+            if tokens(rows) >= tokens(counted.get(thread, ())):     # unless Codex has counted more since
+                counted[thread] = rows
+    cells = defaultdict(lambda: [0] * x.N_FIELDS)
+    for rows in counted.values():
+        for day, model, group, vector in rows:
+            cells[day, model, group] = [a + b for a, b in zip(cells[day, model, group], vector)]
+    text = json.dumps(counted).encode()
+    stamp = {"threads": len(counted), "tokens": sum(map(sum, cells.values())), **stamp,
+             "made": made, "threads_sha256": hashlib.sha256(text).hexdigest()}
+    private.write_bytes(text)
+    private.chmod(0o600)
+    lines = ",\n".join(json.dumps([*key, vector]) for key, vector in sorted(cells.items()))
+    (Path(out) / "codex_index.json").write_text(f'{{"stamp": {json.dumps(stamp)},\n"rows": [\n{lines}\n]}}\n')
     return stamp
 
 

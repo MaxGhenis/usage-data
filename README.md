@@ -118,16 +118,17 @@ content, no file paths, no project names.
   `codex_index.json`, by hand. `accounting.codex.estimatedTokens` says how many
   tokens that is.
   - The number of tokens is Codex's own. Where a session file still exists, the
-    two agree. Helpers of Codex 0.159 can't be compared that way, because their
-    files are gone. That their totals leave out the parent's is inferred: many
-    have fewer tokens than the parent had when it started them.
+    two agree within 1% overall. Helpers of Codex 0.159 can't be compared that
+    way, because their files are gone. That their totals leave out the parent's is
+    inferred: many have fewer tokens than the parent had by then, as estimated
+    from the time. Threads that a person forked weren't checked.
   - Three things are estimates. The shares of input, repeated input and output
     come from the runs of the same model that still have their counters, or of
     the same tier (all `sol` models, for example) if there are fewer than 1,000.
     A thread that ran past midnight (UTC) is divided by the time. Long requests
     can't be told apart, so all have the ordinary rate.
-  - A thread that the page's scan cache knows isn't in the file. Should a
-    session file come back, only what goes beyond the counted tokens is added.
+  - Each thread counts from one source. Should its session files come back, they
+    count if they hold at least as many tokens as the index, and the index if not.
 - **Coverage:** `~/.codex{,-2,-3,-4}/{sessions,archived_sessions}`, the same
   two folders anywhere under `~/.subfleet/lanes/codex-*`, OpenClaw codex
   homes, and `~/.claude/projects` (including `subagents/` transcripts).
