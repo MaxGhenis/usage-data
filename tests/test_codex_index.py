@@ -8,6 +8,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+import build_usage
 import codex_index as tool
 import extract
 
@@ -20,7 +21,7 @@ name = lambda n: f"{n:08x}-0000-7000-8000-000000000000"
 def place(tmp_path, monkeypatch):
     """index(...) and cache(...) write made-up files; run(...) is the tool; read() is what the page then holds."""
     class Place:
-        states, caches = [], []
+        states, caches, page = [], [], None
 
         def index(self, *threads):
             path = tmp_path / f"state{len(self.states)}.sqlite"
@@ -30,15 +31,16 @@ def place(tmp_path, monkeypatch):
             self.states = [*self.states, str(path)]
 
         def cache(self, *files):
-            path = tmp_path / f"cache{len(self.caches)}.sqlite"
+            path = tmp_path / f"cache{len(list(tmp_path.iterdir()))}.sqlite"
             with sqlite3.connect(path) as con:
                 con.execute("CREATE TABLE files (stem, client, result)")
                 con.executemany("INSERT INTO files VALUES (?, 'codex', ?)", [(s, json.dumps(r)) for s, r in files])
             self.caches = [*self.caches, str(path)]
+            return str(path)
 
         def run(self, *chosen):
             (tmp_path / "chosen").write_text(json.dumps(chosen))
-            stamp = tool.main(tmp_path / "chosen", tmp_path, self.caches, self.states, "2026-12-29T00:00:00Z")
+            stamp = tool.main(tmp_path / "chosen", tmp_path, [self.page, *self.caches], self.states, "2026-12-29T00:00:00Z")
             monkeypatch.setattr(extract, "CODEX_INDEX", tmp_path / "codex_index.json")
             monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "scan-cache.sqlite")
             return stamp
@@ -51,6 +53,8 @@ def place(tmp_path, monkeypatch):
     monkeypatch.setattr(tool, "ENOUGH", 2)
     here = Place()
     here.root = tmp_path
+    here.page = here.cache()
+    here.caches = []        # the page's own cache comes first in run()
     here.cache(*[(f"a{n}", {"token_stream": [["", SOL, [100, 90, 10], None]]}) for n in range(2)],
                ("b", {"token_stream": [["", ASTRA, [1000, 500, 0], None]]}))
     return here
@@ -71,18 +75,44 @@ def test_a_run_counts_on_its_day_with_the_mix_of_its_model(place):
     daily = place.read()
     assert cells(daily) == {("2026-10-05", "automated", SOL): [200, 0, 0, 1800, 200],
                             ("2026-10-05", "human", SOL): [100, 0, 0, 900, 100]}
-    assert daily.codex_costs["2026-10-05"]["human"][SOL] == pytest.approx(
-        extract.cost_usd(SOL, [100, 0, 0, 900, 100], "2026-10-05"))
+    for who, n in (("human", 1), ("automated", 2)):
+        assert daily.codex_costs["2026-10-05"][who][SOL] == pytest.approx(
+            extract.cost_usd(SOL, [100 * n, 0, 0, 900 * n, 100 * n], "2026-10-05"))
     assert (stamp["threads"], stamp["tokens"], daily.accounting["codex"]["estimatedTokens"]) == (3, 3300, 3300)
 
 
-def test_only_what_was_chosen_and_nobody_knows_yet_counts(place):
-    place.cache((f"rollout-2026-{name(2)}", {}), ("renamed", {"meta": {"session_id": name(3)}}))
+def test_only_what_was_chosen_and_the_page_does_not_know_counts(place):
+    place.page = place.cache((f"rollout-2026-{name(2)}", {}), ("renamed", {"meta": {"session_id": name(3)}}))
+    place.caches.pop()
+    place.cache((f"rollout-2026-{name(1)}", {}))    # an older cache, which the page doesn't read
     place.index(run(1), run(2), run(3), run(4), run(5, 0), run(6, model=None), run(7, model="gpt-6-luna"))
     stamp = place.run(*(name(n) for n in (1, 2, 3, 5, 6, 7, 8)), name(1))
     assert stamp["threads"] == 1 and stamp["tokens"] == 1100
     assert stamp["skipped"] == {"known already": 2, "no tokens": 1, "no model": 1, "no runs to compare": 1,
                                 "not in the index": 1}
+
+
+def test_a_model_with_enough_runs_has_a_mix_of_its_own(place):
+    place.cache(*[(f"c{n}", {"token_stream": [["", "gpt-6.2-sol", [100, 0, 0], None]]}) for n in range(2)])
+    place.index(run(1), run(2, model="gpt-6.2-sol"))
+    place.run(name(1), name(2))
+    assert cells(place.read()) == {("2026-10-05", "automated", SOL): [100, 0, 0, 900, 100],
+                                   ("2026-10-05", "automated", "gpt-6.2-sol"): [1100, 0, 0, 0, 0]}
+
+
+def test_a_thread_in_several_files_counts_once_for_the_mix(place):
+    copy = lambda total: (f"rollout-{name(9)}", {"token_stream": [["", SOL, total, None]]})
+    place.cache(copy([1000, 0, 0]), copy([2000, 0, 0]))
+    place.cache(copy([1000, 0, 0]))
+    assert tool.read_caches([place.page, *place.caches])[1][SOL] == [3, 2020, 180, 20]
+
+
+def test_every_account_counts_and_two_that_know_a_thread_agree_on_the_higher_total(place):
+    place.index(run(1, 100), run(2, 1100))
+    place.index(run(1, 1100), run(2, 100), run(3))
+    assert place.run(name(1), name(2), name(3))["tokens"] == 3300
+    place.states.reverse()
+    assert place.run(name(1), name(2), name(3))["tokens"] == 3300
 
 
 def test_a_model_with_few_runs_takes_the_mix_of_its_tier(place):
@@ -106,13 +136,67 @@ def test_a_session_file_that_comes_back_does_not_count_again(place):
     assert sum(map(sum, cells(place.read(back)).values())) == 1101
 
 
+@pytest.mark.parametrize("stem,identified,counts", [
+    (f"rollout-{name(1)}", True, 40), ("renamed", True, 40), (f"backup-{name(7)}", True, 40),
+    (f"rollout-{name(7)}", False, 1140)])   # a fork without its first line carries its parent's id
+def test_of_a_session_that_comes_back_and_went_on_only_the_new_part_counts(place, stem, identified, counts):
+    place.index(run(1))
+    place.run(name(1))
+    counter = lambda minute, inp, out, last, out0=0: [f"2026-10-05T10:{minute}:00Z", SOL, [inp, 0, out], [last - out0, 0, out0], False, extract.OWN, 1]
+    stream = [counter(10, 1000, 100, 1100, 100), counter(50, 1040, 100, 40)]
+    meta = {"session_id": name(1), "identified": identified}
+    file = {"token_stream": stream, "meta": meta, "_cache": {"present": True, "algo": extract.CODEX_SCAN_ALGO}}
+    before, daily = place.read(), place.read({f"/x/{stem}.jsonl": file})
+    assert sum(map(sum, cells(daily).values())) - sum(map(sum, cells(before).values())) == counts
+    cost = lambda d: sum(d.codex_costs["2026-10-05"]["automated"].values())
+    if counts == 40:
+        assert cost(daily) - cost(before) == pytest.approx(extract.cost_usd(SOL, [40, 0, 0, 0, 0], "2026-10-05"))
+
+
+def test_a_thread_in_two_files_gives_up_its_counted_tokens_once(place):
+    part = lambda n: {"events": [["2026-10-05T10:00:00Z", SOL, [n, 0, 0, 0, 0], n]]}
+    counted = {"t": 100}
+    rest = [extract._beyond_index(part(n), counted, "t") for n in (70, 70, 5)]
+    assert [sum(e[2][0] for e in r["events"]) for r in rest] == [0, 40, 5]
+    assert [sum(sum(v) for m in r["daily"].values() for v in m.values()) for r in rest] == [0, 40, 5]
+
+
+def test_a_later_run_keeps_what_was_counted(place):
+    place.index(run(1), run(2))
+    place.run(name(1))
+    with pytest.raises(SystemExit):
+        place.run(name(2))
+    assert sum(map(sum, cells(place.read()).values())) == 1100
+    assert place.run(name(1), name(2))["threads"] == 2
+    place.page = place.cache((name(1), {}))     # the page has got it back by itself
+    assert place.run(name(2))["threads"] == 1
+
+
+def test_the_refresh_adds_the_file_and_the_page_says_so(place, monkeypatch):
+    place.index(run(1))
+    place.run(name(1))
+    monkeypatch.setattr(extract, "CODEX_ROOTS", [])
+    monkeypatch.setattr(extract, "CLAUDE_ROOT", place.root / "none")
+    monkeypatch.setattr(extract, "SEED_PATH", place.root / "none")
+    monkeypatch.setattr(extract, "LOGPILE_DB", place.root / "none")
+    daily = extract.extract_daily(1)
+    page = build_usage.build(daily, {}, {}, {})
+    assert page["summary"]["lifetime"]["all"]["codex"]["tokens"] == 1100
+    assert page["accounting"]["codex"]["estimatedTokens"] == 1100 and "estimates" in page["pricing"]["note"]
+    monkeypatch.setattr(extract, "CODEX_INDEX", place.root / "none")
+    daily = extract.extract_daily(1)
+    assert "estimatedTokens" not in daily.accounting["codex"]
+    daily["2026-10-05"]["human"]["codex"][SOL] = [1, 0, 0, 0, 0]
+    assert "estimates" not in build_usage.build(daily, {}, {}, {})["pricing"]["note"]
+
+
 def test_the_public_file_names_no_thread_and_the_private_one_is_private(place):
     place.index(run(1), run(2))
     place.run(name(1), name(2))
     public = (place.root / "codex_index.json").read_text()
     assert not re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-", public) and "secret" not in public
     private = place.root / "indexed-threads.json"
-    assert json.loads(private.read_text()) == [name(1), name(2)] and private.stat().st_mode & 0o777 == 0o600
+    assert json.loads(private.read_text()) == {name(1): 1100, name(2): 1100} and private.stat().st_mode & 0o777 == 0o600
 
 
 def test_without_the_public_file_nothing_changes_and_without_its_twin_nothing_is_published(place, monkeypatch):
@@ -121,7 +205,7 @@ def test_without_the_public_file_nothing_changes_and_without_its_twin_nothing_is
     place.index(run(1))
     place.run(name(1))
     twin = place.root / "indexed-threads.json"
-    twin.write_text("[]")
+    twin.write_text("{}")
     with pytest.raises(ValueError):
         place.read()
     twin.unlink()
@@ -131,7 +215,9 @@ def test_without_the_public_file_nothing_changes_and_without_its_twin_nothing_is
 
 @pytest.mark.parametrize("spoil", [
     lambda rows: rows.pop(), lambda rows: rows[0][3].append(1), lambda rows: rows[0][3].__setitem__(0, -1),
-    lambda rows: rows[0].__setitem__(2, "nobody"), lambda rows: rows[0].__setitem__(0, "yesterday")])
+    lambda rows: rows[0].__setitem__(2, "nobody"), lambda rows: rows[0].__setitem__(0, "yesterday"),
+    lambda rows: rows[0].__setitem__(0, ""), lambda rows: rows[0].__setitem__(0, "2026-10-05T10:00"),
+    lambda rows: rows[0].__setitem__(3, [-1, 0, 0, 1001, 100]), lambda rows: rows[0].__setitem__(3, [100.0, 0, 0, 900, 100])])
 def test_a_damaged_public_file_is_refused(place, spoil):
     place.index(run(1), run(2, begun="2026-10-07T10:00", ended="2026-10-07T10:01"))
     place.run(name(1), name(2))
@@ -151,5 +237,5 @@ def test_every_token_of_the_index_is_counted_once(runs):
     mixes = {SOL: [5000, 3, 90, 7], ASTRA: [2, 1, 0, 1]}
     rows, stamp, counted = tool.count(threads, list(threads), set(), mixes)
     assert sum(sum(r[3]) for r in rows) == stamp["tokens"] == sum(t for t, *_ in runs)
-    assert all(n >= 0 for r in rows for n in r[3]) and counted == sorted(threads)
+    assert all(n >= 0 for r in rows for n in r[3]) and counted == {n: t[0] for n, t in threads.items()}
     assert len({tuple(r[:3]) for r in rows}) == len(rows)

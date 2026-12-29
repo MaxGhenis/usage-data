@@ -1585,13 +1585,12 @@ class DailyUsage(defaultdict):
         self.codex_costs = defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
         self.claude_surcharges = defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
         self.accounting = {"codex": {"unresolvedFiles": 0, "unresolvedTokens": 0,
-                                     "legacyCacheOnlyTokens": 0, "closedFiles": 0,
-                                     "estimatedTokens": 0},
+                                     "legacyCacheOnlyTokens": 0, "closedFiles": 0},
                            "claude": {"closedFiles": 0}}
 
 
 def _add_codex_index(daily):
-    """Add the runs that codex_index.py counted, and return their threads.
+    """Add the runs that codex_index.py counted, and return {thread: its tokens}.
 
     Their session files are gone. Should one come back, it must not count again,
     so the public file works only with the private list of threads made with it.
@@ -1599,14 +1598,14 @@ def _add_codex_index(daily):
     try:
         index = json.loads(CODEX_INDEX.read_text())
     except FileNotFoundError:
-        return frozenset()
+        return {}
     private = CACHE_DB.with_name("indexed-threads.json").read_bytes()
     if hashlib.sha256(private).hexdigest() != index["stamp"]["threads_sha256"]:
         raise ValueError("indexed-threads.json was not made with this codex_index.json")
     tokens = 0
     for day, model, group, vector in index["rows"]:
         if (len(vector) != N_FIELDS or any(type(n) is not int or n < 0 for n in vector)
-                or group not in ("human", "automated") or _utc_day(day) != day):
+                or group not in ("human", "automated") or date.fromisoformat(day).isoformat() != day):
             raise ValueError("invalid row in codex_index.json")
         tokens += sum(vector)
         bucket = daily[day][group]["codex"][model]
@@ -1616,13 +1615,47 @@ def _add_codex_index(daily):
     if tokens != index["stamp"]["tokens"]:
         raise ValueError("codex_index.json is incomplete")
     daily.accounting["codex"]["estimatedTokens"] = tokens
-    return frozenset(json.loads(private))
+    return json.loads(private)
 
 
-def aggregate_codex(results, daily, origin_map, counted=frozenset()):
+def _codex_thread(stem, meta):
+    """A file's thread id. Without its first line, a fork's metadata is its parent's, so its name decides."""
+    named, thread = _UUID.search(stem), (meta or {}).get("session_id")
+    if thread and (meta.get("identified", True) or not named):
+        return thread
+    return named.group() if named else stem
+
+
+def _beyond_index(result, counted, thread):
+    """What a returned session file holds beyond the tokens that the index counted for its thread.
+
+    ``counted[thread]`` goes down by what is left out here, so that a thread in
+    several files gives up its counted tokens only once.
+    """
+    dated = "events" in result
+    uses = result["events"] if dated else [
+        [day, model, vector, None] for day, models in sorted(result.get("daily", {}).items())
+        for model, vector in sorted(models.items())]
+    events, daily = [], defaultdict(lambda: defaultdict(lambda: [0] * N_FIELDS))
+    for when, model, vector, size in uses:
+        rest = []
+        for n in vector:
+            known = min(n, counted[thread])
+            counted[thread] -= known
+            rest.append(n - known)
+        if any(rest):
+            events.append([when, model, rest, size])
+            bucket = daily[_utc_day(when)][model]
+            for i, n in enumerate(rest):
+                bucket[i] += n
+    return {**result, "daily": daily, **({"events": events} if dated else {})}
+
+
+def aggregate_codex(results, daily, origin_map, indexed=None):
     """Price reconciled requests before adding them to existing daily buckets.
 
-    ``counted`` names threads that are in the totals already (_add_codex_index).
+    ``indexed`` holds the threads that are in the totals already, with their
+    tokens (_add_codex_index). Only what goes beyond those counts here.
 
     The returned per-file results support private reconciliation audits;
     only aggregate uncertainty counts are exposed by the build.
@@ -1630,10 +1663,11 @@ def aggregate_codex(results, daily, origin_map, counted=frozenset()):
     reconciled = reconcile_codex_results(results)
     accounting = getattr(daily, "accounting", {}).get("codex")
     costs = getattr(daily, "codex_costs", None)
+    counted = dict(indexed or {})
     for path, result in reconciled.values():
-        named = _UUID.search(Path(path).stem)
-        if (named.group() if named else (result.get("meta") or {}).get("session_id")) in counted:
-            continue
+        thread = _codex_thread(Path(path).stem, result.get("meta"))
+        if thread in counted:
+            result = _beyond_index(result, counted, thread)
         origin = _codex_origin(Path(path).stem, result.get("meta"), origin_map)
         cache = result.get("_cache", {})
         cache_only = cache.get("present") is False

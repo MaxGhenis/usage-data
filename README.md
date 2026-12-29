@@ -114,14 +114,20 @@ content, no file paths, no project names.
   totals; per day, whichever source knows more tokens wins wholesale.
 - **Codex runs whose session files are gone.** Codex keeps one number per thread
   in its own index (`state_5.sqlite`), all input plus output, and keeps it when
-  the session file is deleted. `codex_index.py` turned those numbers into
-  `codex_index.json`, by hand and once for a batch of deleted files.
-  `accounting.codex.estimatedTokens` says how many tokens that is. The number of
-  tokens is Codex's own. Estimated are the share of repeated input, taken from
-  the runs of the same model that still have their counters, and the days of
-  threads that ran past midnight (UTC). Without request sizes, long requests
-  cost the ordinary rate. A thread that the scan cache knows isn't in the file,
-  and should a session file come back, it isn't counted again.
+  the session file is deleted. `codex_index.py` turns those numbers into
+  `codex_index.json`, by hand. `accounting.codex.estimatedTokens` says how many
+  tokens that is.
+  - The number of tokens is Codex's own. Where a session file still exists, the
+    two agree. Helpers of Codex 0.159 can't be compared that way, because their
+    files are gone. That their totals leave out the parent's is inferred: many
+    have fewer tokens than the parent had when it started them.
+  - Three things are estimates. The shares of input, repeated input and output
+    come from the runs of the same model that still have their counters, or of
+    the same tier (all `sol` models, for example) if there are fewer than 1,000.
+    A thread that ran past midnight (UTC) is divided by the time. Long requests
+    can't be told apart, so all have the ordinary rate.
+  - A thread that the page's scan cache knows isn't in the file. Should a
+    session file come back, only what goes beyond the counted tokens is added.
 - **Coverage:** `~/.codex{,-2,-3,-4}/{sessions,archived_sessions}`, the same
   two folders anywhere under `~/.subfleet/lanes/codex-*`, OpenClaw codex
   homes, and `~/.claude/projects` (including `subagents/` transcripts).

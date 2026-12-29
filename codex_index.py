@@ -2,21 +2,23 @@
 
 Codex keeps one number per thread in ``state_5.sqlite``: ``tokens_used``, all
 input (repeated input included) plus output. It stays when the session file is
-deleted. Run this by hand, once for each batch of deleted files:
+deleted. Run this by hand, after session files were deleted:
 
-    python3 codex_index.py CHOSEN OUT CACHE [CACHE ...] -- STATE [STATE ...]
+    python3 codex_index.py CHOSEN OUT CACHE [OLDER ...] -- STATE [STATE ...]
 
-``CHOSEN`` is a JSON list of the threads that may be counted. Threads that one
-of the scan caches knows are left out, because the page has them already.
+``CHOSEN`` is a JSON list of all threads that may be counted, those of earlier
+runs included. It stops if one that ``OUT`` has already would be lost. Threads
+that ``CACHE``, the page's scan cache, knows are left out, because the page has
+them already. ``OLDER`` caches only help with the estimates.
 
 ``OUT/codex_index.json`` holds totals by day, model and kind, and is public.
-``OUT/indexed-threads.json`` names the threads. It is private: put it beside the
-scan cache before the public file goes live. If one of their files comes back,
-extract.py leaves it out, so nothing counts twice.
+``OUT/indexed-threads.json`` names the threads and their tokens. It is private:
+put it beside the scan cache before the public file goes live. If one of their
+files comes back, extract.py adds only what goes beyond those tokens.
 
-What the index doesn't say is estimated: how much of the input was repeated,
-from the last counters of the runs in the caches, model by model, and on which
-of its days a thread that ran past midnight (UTC) used how much, by the time.
+What the index doesn't say is estimated: the shares of input, repeated input and
+output, from the last counters of the runs in the caches, model by model, and on
+which of its days a thread that ran past midnight (UTC) used how much, by the time.
 """
 
 import hashlib
@@ -44,31 +46,37 @@ def tier(model):
 
 
 def read_caches(paths):
-    """(every thread that a cache knows, {model: [runs, input, repeated input, output]})."""
-    known, mixes = set(), defaultdict(lambda: [0] * 4)
+    """(every thread that the first cache knows, {model: [runs, input, repeated input, output]})."""
+    known, last, mixes = set(), {}, defaultdict(lambda: [0] * 4)
     for path in paths:
         with _open(path) as con:
             for stem, text in con.execute("SELECT stem, result FROM files WHERE client = 'codex'"):
                 result = json.loads(text)
                 named = x._UUID.search(stem)
-                known |= {t for t in (named and named.group(), result.get("meta", {}).get("session_id")) if t}
+                if path == paths[0]:
+                    known |= {t for t in (named and named.group(), result.get("meta", {}).get("session_id")) if t}
                 stream = result.get("token_stream")
-                if stream:
-                    total = stream[-1][2]
-                    for i, n in enumerate((1, total[0] - total[1], total[1], total[2])):
-                        mixes[stream[-1][1]][i] += n
+                if stream:      # a thread in several files or caches counts once, with its longest history
+                    thread, total = x._codex_thread(stem, result.get("meta")), stream[-1][2]
+                    last[thread] = max(last.get(thread, ([],)), (total, stream[-1][1] or ""))
+    for total, model in last.values():
+        for i, n in enumerate((1, total[0] - total[1], total[1], total[2])):
+            mixes[model][i] += n
     return known, mixes
 
 
 def read_index(paths):
-    """{thread: (tokens, model, first second, last second, whether it ran on its own)}."""
+    """{thread: (tokens, model, first second, last second, whether it ran on its own)}.
+
+    If two accounts know a thread, the higher total counts.
+    """
     threads = {}
     for path in paths:
         with _open(path) as con:
             for thread, tokens, model, begun, ended, source in con.execute(
                     "SELECT id, tokens_used, model, created_at, updated_at, source FROM threads"):
-                threads[thread] = (tokens or 0, model, begun, max(begun, ended or begun),
-                                   source != "vscode")
+                found = tokens or 0, model or "", begun, max(begun, ended or begun), source != "vscode"
+                threads[thread] = max(found, threads.get(thread, found))
     return threads
 
 
@@ -95,12 +103,12 @@ def days(begun, ended):
 
 
 def count(threads, chosen, known, mixes):
-    """(rows, stamp, the threads counted)."""
+    """(rows, stamp, {thread counted: its tokens})."""
     tiers = defaultdict(lambda: [0] * 4)
     for model, mix in mixes.items():
         for i, n in enumerate(mix):
             tiers[tier(model)][i] += n
-    cells, counted, skipped = defaultdict(int), [], defaultdict(int)
+    cells, counted, skipped = defaultdict(int), {}, defaultdict(int)
     for thread in sorted(set(chosen)):
         tokens, model, begun, ended, own = threads.get(thread, (0, None, 0, 0, True))
         why = ("not in the index" if thread not in threads else "no tokens" if not tokens
@@ -109,7 +117,7 @@ def count(threads, chosen, known, mixes):
         if why:
             skipped[why] += 1
             continue
-        counted.append(thread)
+        counted[thread] = tokens
         parts = days(begun, ended)
         for day, n in zip(parts, split(tokens, list(parts.values()))):
             cells[day, model, "automated" if own else "human"] += n
@@ -129,9 +137,13 @@ def count(threads, chosen, known, mixes):
 def main(chosen, out, caches, states, made):
     known, mixes = read_caches(caches)
     rows, stamp, counted = count(read_index(states), json.loads(Path(chosen).read_text()), known, mixes)
-    private = json.dumps(counted).encode()
-    stamp |= {"made": made, "threads_sha256": hashlib.sha256(private).hexdigest()}
     out = Path(out)
+    if (out / "indexed-threads.json").exists():
+        lost = set(json.loads((out / "indexed-threads.json").read_text())) - set(counted) - known
+        if lost:
+            raise SystemExit(f"{len(lost)} threads that are counted now would be lost; CHOSEN must name them too")
+    private = json.dumps(counted).encode()
+    stamp = {**stamp, "made": made, "threads_sha256": hashlib.sha256(private).hexdigest()}
     (out / "indexed-threads.json").write_bytes(private)
     (out / "indexed-threads.json").chmod(0o600)
     lines = ",\n".join(json.dumps(r) for r in rows)

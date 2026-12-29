@@ -657,6 +657,13 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
                 "cache-write data). Some session files may not be opened by "
                 "scripts, so usage and prompts in them can be missing; "
                 "closedFiles under accounting says how many."
+                + (" Codex runs whose session files are gone are counted from the "
+                   "token totals in Codex's own index; estimatedTokens under "
+                   "accounting.codex says how many tokens. For these, the shares of "
+                   "input, cached input and output and the days of runs that went "
+                   "past midnight are estimates, and every request has the "
+                   "short-context rate."
+                   if getattr(daily_usage, "accounting", {}).get("codex", {}).get("estimatedTokens") else "")
             ),
             "models": pricing_models,
             "modelsAsOf": today.isoformat(),
@@ -670,8 +677,7 @@ def build(daily_usage, msgs_by_day, prompts_by_date, leaderboards):
         },
         "accounting": getattr(daily_usage, "accounting", {
             "codex": {"unresolvedFiles": 0, "unresolvedTokens": 0,
-                      "legacyCacheOnlyTokens": 0, "closedFiles": 0,
-                      "estimatedTokens": 0},
+                      "legacyCacheOnlyTokens": 0, "closedFiles": 0},
             "claude": {"closedFiles": 0},
         }),
         "leaderboards": leaderboards,

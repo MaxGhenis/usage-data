@@ -201,7 +201,7 @@ def test_unresolved_and_legacy_rows_still_publish(tmp_path):
     assert total_daily(daily) == [30, 0, 0, 100, 13]
     assert daily.accounting["codex"] == {
         "unresolvedFiles": 1, "unresolvedTokens": 110, "legacyCacheOnlyTokens": 33,
-        "closedFiles": 0, "estimatedTokens": 0}
+        "closedFiles": 0}
 
 
 @pytest.mark.parametrize("listed", [False, True])
