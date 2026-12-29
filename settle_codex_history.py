@@ -212,8 +212,8 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
             r["_cache"] = dict(algo=algo, present=bool(present))
             info[path] = size, mtime
             sizes[stem].add(size)
-            if r.get("meta", {}).get("session_id"):
-                names[x._codex_thread(stem, r["meta"])].add(stem)
+            if r.get("meta", {}).get("session_id") or algo >= x.CODEX_HISTORY_VERSION and x._UUID.search(stem):
+                names[x._codex_thread(stem, r.get("meta", {}))].add(stem)
     live = {p: r for p, r in current.items() if r["_cache"]["algo"] >= x.CODEX_HISTORY_VERSION}
     live_names = {Path(p).stem for p in live}
     old = {Path(p).stem: p for p in current if Path(p).stem not in live_names}
@@ -291,7 +291,7 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
     # None on the machine this was made for. What such a file has lost or moved, nobody can tell.
     errors["archives that are not the file seen before"] = stats["archive_differs"]
     # Codex can put a thread in two files. Only one of them may have use, or the thread could count twice.
-    used = {Path(p).stem for p, r in joint.items() if has_use(r)}
+    used = {Path(p).stem for p, r in joint.items() if has_use(r)} | {stem for stem, days in tails.items() if days}
     errors["threads with two names"] = sum(len(v & used) > 1 and not v.isdisjoint(wanted) for v in names.values())
     for path, r in joint.items():
         stem = Path(path).stem
@@ -303,7 +303,7 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
             add(unresolved[side], x._utc_day(ts), model, vector, size)
 
     say(f"Reconciling {len(wanted)} old sessions with {len(live)} live rows")
-    totals, sessions, rows = {}, [], defaultdict(lambda: [0] * x.N_FIELDS)
+    totals, sessions, rows = defaultdict(dict), [], defaultdict(lambda: [0] * x.N_FIELDS)
     uncertain = legacy = inconsistent = 0
     for path, r in x.reconcile_codex_results(joint, audit=audit).values():
         if path in live:
@@ -339,8 +339,7 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
         for day, _, v, _ in tail:
             expected[day] = expected.get(day, 0) + sum(v)
         inconsistent += days != expected
-        if thread not in totals or has_use(r):  # an empty second file must not hide the first one's total
-            totals[thread] = None if any(e[4] for e in stream) else total
+        totals[thread][stem] = None if any(e[4] for e in stream) else total
         uncertain += bool(reasons)
         sessions.append(dict(stem=stem, thread=thread, days=days, tokens=sum(days.values()),
                              cost=cost, reasons=reasons, **{"class": kind}))
@@ -363,7 +362,10 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
                  unresolved_files=uncertain, legacy=legacy)
     history = dict(stamp=stamp, rows=[[*key, v] for key, v in sorted(rows.items())])
     private(out / "sessions.json", sessions)
-    private(out / "settled.json", [totals])
+    # A thread has the total of its file with use. If it has two files, each has its own as well, because either can go on.
+    settled = {thread: files[max(files, key=used.__contains__)] for thread, files in totals.items()}
+    settled.update((stem, total) for files in totals.values() if len(files) > 1 for stem, total in files.items())
+    private(out / "settled.json", [settled])
     stamp["settled_sha256"] = digest(out / "settled.json")
     (out / "report.json").write_text(json.dumps({**report, "stamp": stamp}, indent=2))
     say(stamp["sessions"])

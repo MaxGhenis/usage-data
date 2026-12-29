@@ -220,11 +220,39 @@ def test_a_thread_in_two_files_counts_once_if_one_of_them_is_empty(tmp_path, ref
         run(tmp_path, {used: (2, OLD), bare: (2, {})}, {}, {archive(used, lines), archive(bare, header)})
     else:
         run(tmp_path, {used: (2, OLD), bare: (2, {})}, {used: (3, v3(lines)), bare: (3, v3(header))})
-    assert json.loads((tmp_path / "settled.json").read_text()) == {thread: [100, 0, 1]}
+    assert json.loads((tmp_path / "settled.json").read_text()) == {
+        thread: [100, 0, 1], used.stem: [100, 0, 1], bare.stem: [0, 0, 0]}
     settled = refresh()
     assert sum(settled[DAY]["automated"]["codex"][MODEL]) == 101
     scan(used, lines)       # and not once more when it comes back
     assert refresh(used)[DAY] == settled[DAY]
+    # Either file can go on. The empty one begins at zero, the other one at its total.
+    scan(used, [*lines, *counters([[30, 0, 1]], LATER, [100, 0, 1])[0]])
+    assert sum(refresh(used)[LATER]["automated"]["codex"][MODEL]) == 31
+    scan(bare, [*header, *counters([[30, 0, 1]], LATER)[0]])
+    assert sum(refresh(used, bare)[LATER]["automated"]["codex"][MODEL]) == 31 + 31
+
+
+def test_an_empty_settled_file_takes_nothing_from_the_thread_after_a_reset(tmp_path, refresh):
+    header, live = [metadata(NAME[-36:]), context()], tmp_path / f"{NAME}_{NAME[-36:-1]}9.jsonl"
+    run(tmp_path, {tmp_path / f"{NAME}.jsonl": (2, {})}, {tmp_path / f"{NAME}.jsonl": (3, v3(header))})
+    scan(live, [*header, *counters([[100, 0, 2]], LATER)[0], token([0, 0, 0], [0, 0, 0], LATER + "T08:00:00Z"),
+                token([30, 0, 1], [30, 0, 1], LATER + "T09:00:00Z")])
+    assert sum(refresh(live)[LATER]["automated"]["codex"][MODEL]) == 133
+
+
+@pytest.mark.parametrize("second", ["later days", "live without its first line"])
+def test_two_files_with_use_are_refused_however_the_use_is_known(tmp_path, second):
+    first, other = tmp_path / f"{NAME}.jsonl", tmp_path / f"{NAME}_{NAME[-36:-1]}9.jsonl"
+    made = [metadata(NAME[-36:]), context(), *counters([[100, 0, 1]], DAY)[0]]
+    old, saved = {first: (2, OLD)}, {first: (3, v3(made))}
+    if second == "later days":
+        old[other] = (2, {"daily": {LATER: {MODEL: [30, 0, 0, 0, 1]}}}, 11, 2)
+        saved[other] = (3, v3([metadata(NAME[-36:]), context(), token([0, 0, 0], [0, 0, 0])]))
+    else:
+        old[other] = (5, {"meta": {}, "daily": {DAY: {MODEL: [30, 0, 0, 0, 1]}}})
+    with pytest.raises(ValueError, match="two names: 1"):
+        run(tmp_path, old, saved)
 
 
 def test_a_refusal_takes_away_an_earlier_file(tmp_path):

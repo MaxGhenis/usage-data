@@ -870,7 +870,7 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
     # The history file already paid for the prefix, even if a conversion
     # changed every timestamp or omitted the exact last settled counter.
     floor = result.get("_settled")
-    returned_reset = "_settled" in result and (floor is None or any(e[4] for e in stream))
+    returned_reset = "_settled" in result and _is_counted(floor) and (floor is None or any(e[4] for e in stream))
     if returned_reset or not any(floor or ()):
         floor = None  # nothing was billed yet, so the counter can still begin with its parent's
     if floor:
@@ -1772,9 +1772,10 @@ def _add_codex_history(results, daily):
     live = {}
     for path, result in results.items():
         if result["_cache"]["algo"] >= CODEX_HISTORY_VERSION:
-            thread = _codex_thread(Path(path).stem, result.get("meta", {}))
-            if thread in settled:
-                result = dict(result, _settled=settled[thread])
+            stem = Path(path).stem
+            thread = _codex_thread(stem, result.get("meta", {}))
+            if thread in settled:   # a thread in two files has a total for each of them too
+                result = dict(result, _settled=settled.get(stem, settled[thread]))
             live[path] = result
     return live, settled
 

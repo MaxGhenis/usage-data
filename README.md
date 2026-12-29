@@ -131,7 +131,8 @@ content, no file paths, no project names.
     can't be told apart, so all have the ordinary rate.
   - These threads count from the index only. A session file with the id of one, in
     its name or in its first line, doesn't count, even if it names another thread
-    as well. `accounting.codex.returnedFiles` says how many such sessions the scan
+    as well. Only a thread of the settled history (below) can begin with the
+    first line of one and count. `accounting.codex.returnedFiles` says how many such sessions the scan
     has seen. If Codex goes on with such a thread, its number in the index grows, and
     the next run of `codex_index.py` takes that over.
 - **Antigravity.** Google's agent app and command line keep one SQLite file per
