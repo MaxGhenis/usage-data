@@ -1615,9 +1615,9 @@ def _load_codex_index():
 
 
 def _is_indexed(path, result, indexed):
-    """Whether a session file belongs to a thread that the index counts, by its name or by its first line."""
-    named = _UUID.search(Path(path).stem)
-    return bool({named and named.group(), (result.get("meta") or {}).get("session_id")} & indexed.keys())
+    """Whether a session file belongs to a thread that the index counts, by any id in its name or by its first line."""
+    named = {found.group() for found in _UUID.finditer(Path(path).stem)}
+    return bool({*named, (result.get("meta") or {}).get("session_id")} & indexed.keys())
 
 
 def aggregate_codex(results, daily, origin_map, indexed=None):

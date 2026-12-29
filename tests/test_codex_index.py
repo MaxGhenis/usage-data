@@ -4,6 +4,7 @@ import json
 import re
 import sqlite3
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 from hypothesis import given, settings
@@ -158,7 +159,8 @@ def test_a_run_past_midnight_is_shared_out_by_the_time(place):
 
 @pytest.mark.parametrize("stem,thread,first_line", [
     (f"rollout-2026-10-05T10-00-00-{name(1)}", name(1), True), ("renamed", name(1), True),
-    (f"backup-{name(1)}", name(1), False), (f"rollout-{name(7)}", name(1), True), (f"rollout-{name(2)}", name(1), True)])
+    (f"backup-{name(1)}", name(1), False), (f"rollout-{name(7)}", name(1), True), (f"rollout-{name(2)}", name(1), True),
+    (f"{name(7)}-rollout-{name(1)}", name(1), False)])
 @pytest.mark.parametrize("totals", [[[1000, 900, 100]], [[1000, 900, 100], [1500, 1000, 200]], [[300, 0, 10]]])
 def test_a_session_file_that_comes_back_is_reported_and_changes_nothing(place, stem, thread, first_line, totals):
     place.index(run(1), run(2, 400))
@@ -210,6 +212,23 @@ def test_a_later_run_counts_what_codex_has_counted_since(place, known):
         place.states.clear()
         place.index(run(1, tokens))
         assert place.run()["tokens"] == counted == total(place.read())
+
+
+def test_an_interrupted_run_leaves_what_was_there(place, monkeypatch):
+    place.index(run(1), run(2))
+    place.run(name(1))
+    written, write = [], Path.write_bytes
+
+    def full(path, content):
+        written.append(path)
+        if len(written) == 2:
+            raise OSError("no space left")
+        return write(path, content)
+    monkeypatch.setattr(Path, "write_bytes", full)
+    with pytest.raises(OSError):
+        place.run(name(2))
+    monkeypatch.setattr(Path, "write_bytes", write)
+    assert total(place.read()) == 1100 and place.run(name(2))["threads"] == 2
 
 
 @pytest.mark.parametrize("trouble", ["no private file", "another private file", "no public file"])

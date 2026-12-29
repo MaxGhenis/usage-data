@@ -54,7 +54,7 @@ def read_caches(paths):
                 result = json.loads(text)
                 named = x._UUID.search(stem)
                 if path == paths[0]:
-                    known |= {t for t in (named and named.group(), result.get("meta", {}).get("session_id")) if t}
+                    known |= {found.group() for found in x._UUID.finditer(stem)} | {result.get("meta", {}).get("session_id")}
                 stream = result.get("token_stream")
                 if stream:      # a thread in several files or caches counts once, with its longest history
                     thread, total = result.get("meta", {}).get("session_id") or named and named.group() or stem, stream[-1][2]
@@ -152,10 +152,13 @@ def main(chosen, out, caches, states, made):
     text = json.dumps(counted).encode()
     stamp = {"threads": len(counted), "tokens": sum(map(sum, cells.values())), **stamp,
              "made": made, "threads_sha256": hashlib.sha256(text).hexdigest()}
-    private.write_bytes(text)
-    private.chmod(0o600)
     lines = ",\n".join(json.dumps([*key, vector]) for key, vector in sorted(cells.items()))
-    public.write_text(f'{{"stamp": {json.dumps(stamp)},\n"rows": [\n{lines}\n]}}\n')
+    new = {private: text, public: f'{{"stamp": {json.dumps(stamp)},\n"rows": [\n{lines}\n]}}\n'.encode()}
+    for path, content in new.items():       # both complete, before either replaces what is there
+        path.with_suffix(".new").write_bytes(content)
+        path.with_suffix(".new").chmod(0o600 if path == private else 0o644)
+    for path in new:
+        path.with_suffix(".new").replace(path)
     return stamp
 
 
