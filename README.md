@@ -43,10 +43,14 @@ content, no file paths, no project names.
   counts, with one exception under
   [known gaps](#known-gaps-in-the-codex-counts).
 - **Codex counter resets.** An all-zero total starts a new count, and the
-  counts are added up. Input, cached input and output are held back
-  separately. If one goes down in any other way, it adds nothing until it
-  catches up, while the others still count, and the file is reported.
-  Rate-limit-only updates are ignored.
+  counts are added up. A total can also start again without such a line, or go
+  on from an earlier value, for example when two programs have one thread open.
+  Then a request counts with its own size if its total minus that size is a
+  value that the file has shown before, or zero after a fall. It must not stand
+  in the file twice, in the parent's file, or in a stretch that a jump of the
+  total has counted already. If a total goes down in any other way, it adds
+  nothing until it catches up, and the file is reported. Rate-limit-only updates
+  are ignored.
 - **What the scanner finds uncertain is published and reported.** It doesn't
   notice every case: see [known gaps](#known-gaps-in-the-codex-counts).
   `accounting.codex` in `usage.json` holds `unresolvedFiles` and
@@ -224,8 +228,8 @@ count from the settled history, which knows their requests. What 22 of them did
 after September's cache was saved, 51 million tokens, isn't counted.
 
 When a session returns, only increases beyond its saved total count. Where only
-daily amounts survived, that total is an estimate. A reset makes the cutoff
-ambiguous, so a returning session with a known reset is left out and reported as
+daily amounts survived, that total is an estimate. A total that
+starts again makes the cutoff ambiguous, so such a returning session is left out and reported as
 unresolved, unless nothing of it was counted before. When Codex reverts a thread,
 it goes on in a second file. Each file has its own total, and one that wasn't
 settled counts from its own start.

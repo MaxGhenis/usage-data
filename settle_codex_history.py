@@ -341,7 +341,7 @@ def settle(cache, september, out, may_open, origins, workers=4, say=print):
         inconsistent += days != expected
         key = x._settled_key(stem, thread, meta) or thread
         if key not in totals or stem in used:
-            totals[key] = None if any(total) and any(e[4] for e in stream) else total
+            totals[key] = None if any(total) and x._starts_again(stream) else total
         uncertain += bool(reasons)
         sessions.append(dict(stem=stem, thread=thread, days=days, tokens=sum(days.values()),
                              cost=cost, reasons=reasons, **{"class": kind}))

@@ -768,6 +768,12 @@ def scan_codex_file(path: str, lines=None):
     })
 
 
+def _starts_again(stream):
+    """Whether the counter goes back anywhere, with a zero line or without one. One total then can't say how far a file was counted."""
+    return any(e[4] for e in stream) or any(
+        t < b for one, after in zip(stream, stream[1:]) for b, t in zip(one[2], after[2]))
+
+
 def _codex_totals(result):
     """{cumulative total: positions of the counters that show it} in one file."""
     if "_totals" not in result:
@@ -870,7 +876,7 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
     # The history file already paid for the prefix, even if a conversion
     # changed every timestamp or omitted the exact last settled counter.
     floor = result.get("_settled")
-    returned_reset = "_settled" in result and _is_counted(floor) and (floor is None or any(e[4] for e in stream))
+    returned_reset = "_settled" in result and _is_counted(floor) and (floor is None or _starts_again(stream))
     if returned_reset or not any(floor or ()):
         floor = None  # nothing was billed yet, so the counter can still begin with its parent's
     if floor:
@@ -916,7 +922,14 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
     reasons = set()
     unresolved = 0
     removed_baseline = 0
+    # Counters and requests so far, and the stretches that a jump has billed.
+    earlier, requests, jumps = set(), set(), []
     for i, (ts, model, total, last, reset, place, _number) in enumerate(stream):
+        fell = i and any(t < b for t, b in zip(total, stream[i - 1][2]))
+        request = tuple(total), tuple(last or ())
+        again = request in requests
+        earlier.add(request[0])
+        requests.add(request)
         if reset:
             # A reset proves the next epoch starts at zero. Its first observed
             # total can contain several requests; subtracting total-last would
@@ -925,6 +938,18 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
             known_baseline = True
             continue
         delta = [max(0, t - b) for t, b in zip(total, baseline)]
+        # The counter can start again without saying so, or go on from an earlier
+        # value: two programs that have one thread open do that. The request's own
+        # size then says what is new, below the highest counter as well.
+        went_on = False
+        if last and any(last) and delta != last and known_baseline and not again and i >= max(inherited, left_out):
+            start = tuple(t - l for t, l in zip(total, last))
+            went_on = (start in earlier or fell and not any(start)) and not any(
+                all(a <= b for a, b in zip(low, start)) and all(a <= b for a, b in zip(total, high)) for low, high in jumps
+            ) and not any(_same_counter(stream[i], parent["token_stream"][j])
+                          for parent in parents for j in _codex_totals(parent).get(tuple(total), []))
+            if went_on:
+                delta = list(last)
         observed = _codex_vector(delta)
         tokens = sum(observed)
         billed = None
@@ -991,6 +1016,7 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
                     doubts.add("missing_request_usage")
                 elif delta != last:
                     doubts.add("delta_last_mismatch")
+                    jumps.append((tuple(baseline), tuple(total)))
                 if _epoch_second(ts) is None:
                     doubts.add("invalid_event_timestamp")
                 billed = vector = _codex_vector(delta)
@@ -998,10 +1024,10 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
                 bucket = daily[_utc_day(ts)][model]
                 for j, value in enumerate(vector):
                     bucket[j] += value
-        backwards = i >= inherited and any(t < b for t, b in zip(total, baseline))
+        backwards = i >= inherited and not went_on and any(t < b for t, b in zip(total, baseline))
         if backwards:
-            # Not an explicit reset, so it clamps. If the counter did start
-            # again, what it adds until it catches up is missing.
+            # Nothing shows where this lower counter comes from, so it clamps.
+            # What it adds until it catches up can be missing.
             reasons.add("counter_went_back")
             unresolved += 0 if doubts else tokens or sum(_codex_vector(last or [0, 0, 0]))
         if doubts and tokens:

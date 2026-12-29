@@ -584,7 +584,7 @@ def test_an_unchanged_session_adds_nothing_when_it_returns(tmp_path, refresh, ch
         lines.append(token([150, 60, 15], [50, 20, 5], DAY + "T02:00:00Z"))
     run(tmp_path, {path: (2, OLD)}, {path: (3, v3(lines))})
     settled = refresh()
-    assert sum(settled[DAY]["automated"]["codex"][MODEL]) == 220
+    assert sum(settled[DAY]["automated"]["codex"][MODEL]) == (275 if change == "counter went back" else 220)
     scan(path, lines[change == "no header":])
     assert refresh(path) == settled
 
