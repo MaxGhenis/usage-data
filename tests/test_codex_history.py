@@ -337,7 +337,7 @@ def refresh(tmp_path, monkeypatch):
 
     def read(*files):
         paths = list(map(str, files))
-        return extract._extract_daily({"codex": paths, "claude": []}, set(paths), 1)
+        return extract._extract_daily({"codex": paths, "claude": [], "antigravity": []}, set(paths), 1)
     return read
 
 

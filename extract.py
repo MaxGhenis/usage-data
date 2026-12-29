@@ -88,6 +88,7 @@ from functools import cmp_to_key, lru_cache
 from multiprocessing.connection import wait
 from pathlib import Path
 
+import antigravity
 from access import openable
 
 HOME = Path.home()
@@ -96,6 +97,7 @@ CACHE_DB = TRACKER_DIR / "scan-cache.sqlite"
 LOGPILE_DB = HOME / "logpile" / "logpile.db"
 SEED_PATH = TRACKER_DIR / "claude_history_seed.json"
 CODEX_HISTORY = TRACKER_DIR / "codex_history.json"
+CODEX_INDEX = TRACKER_DIR / "codex_index.json"
 
 CODEX_ROOTS = [
     home_dir / sub
@@ -216,6 +218,11 @@ PRICING = {
     "claude-sonnet-4":  {"input": 3.0,  "cached": 0.30, "output": 15.0, "cw5m": 3.75,  "cw1h": 6.0,  "source": "Anthropic list"},
     "claude-haiku-5-5": {"input": 0.1,  "cached": 0.01, "output": 0.5,  "cw5m": 0.125, "cw1h": 0.2,  "source": "Anthropic list (prompts up to 100k tokens)"},
     "claude-haiku-4-5": {"input": 1.0,  "cached": 0.10, "output": 5.0,  "cw5m": 1.25,  "cw1h": 2.0,  "source": "Anthropic list"},
+    # Google. A cache write costs what other input costs until January 12, 2027 (RATE_CHANGES).
+    "gemini-4-carbon":   {"input": 4.0, "cached": 0.20,  "output": 20.0, "cw5m": 4.0, "source": "Google list"},
+    "gemini-4-neon":     {"input": 3.0, "cached": 0.15,  "output": 15.0, "cw5m": 3.0, "source": "Google list"},
+    "gemini-4-hydrogen": {"input": 1.5, "cached": 0.075, "output": 7.5,  "cw5m": 1.5, "source": "Google list"},
+    "gemini-4-helium":   {"input": 1.5, "cached": 0.075, "output": 7.5,  "cw5m": 1.5, "source": "Google list"},
     # OpenAI
     "gpt-6.3-astra":   {"input": 8.0,  "cached": 0.40, "output": 40.0, "source": "OpenAI list"},
     "gpt-6.2-astra":   {"input": 8.0,  "cached": 0.40, "output": 40.0, "source": "OpenAI list"},
@@ -262,6 +269,9 @@ RATE_CHANGES = {
     "gpt-5.6": _GPT_5_6_SOL_CHANGES,
     "gpt-5.6-terra": [("2026-07-30", {"input": 2.0, "cached": 0.20, "output": 12.0})],
     "gpt-5.6-luna": [("2026-07-30", {"input": 0.2, "cached": 0.02, "output": 1.2})],
+    # Google's pricing page: from then on, cache writes on all Gemini 4 models cost 1.25 times the input.
+    **{model: [("2027-01-12", {"cw5m": 1.25 * PRICING[model]["input"]})]
+       for model in ("gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-4-helium")},
 }
 
 # Claude rates for a request whose prompt (input, cache reads and cache
@@ -1621,8 +1631,43 @@ class DailyUsage(defaultdict):
                            "claude": {"closedFiles": 0}}
 
 
-def aggregate_codex(results, daily, origin_map):
+def _load_codex_index(settled=()):
+    """{thread: its rows} of the runs that codex_index.py counted: [day, model, group, vector].
+
+    Threads in ``settled`` are left out: the settled history has their requests.
+
+    The public file holds their sum, the private one names the threads. One
+    without the other, or two that don't match, stop the build.
+    """
+    try:
+        index = json.loads(CODEX_INDEX.read_text())
+    except FileNotFoundError:
+        return {}
+    private = CACHE_DB.with_name("indexed-threads.json").read_bytes()
+    if hashlib.sha256(private).hexdigest() != index["stamp"]["threads_sha256"]:
+        raise ValueError("indexed-threads.json was not made with this codex_index.json")
+    threads, total = json.loads(private), defaultdict(lambda: [0] * N_FIELDS)
+    for rows in threads.values():
+        for day, model, group, vector in rows:
+            if (len(vector) != N_FIELDS or any(type(n) is not int or n < 0 for n in vector)
+                    or group not in ("human", "automated") or date.fromisoformat(day).isoformat() != day):
+                raise ValueError("invalid row in indexed-threads.json")
+            total[day, model, group] = [a + b for a, b in zip(total[day, model, group], vector)]
+    if sorted([*key, vector] for key, vector in total.items()) != sorted(index["rows"]):
+        raise ValueError("codex_index.json is not the sum of its threads")
+    return {thread: rows for thread, rows in threads.items() if thread not in settled}
+
+
+def _is_indexed(path, result, indexed):
+    """Whether a session file belongs to a thread that the index counts, by any id in its name or by its first line."""
+    named = {found.group() for found in _UUID.finditer(Path(path).stem)}
+    return bool({*named, (result.get("meta") or {}).get("session_id")} & indexed.keys())
+
+
+def aggregate_codex(results, daily, origin_map, indexed=None):
     """Price reconciled requests before adding them to existing daily buckets.
+
+    ``indexed`` holds the threads that Codex's index counts (_load_codex_index).
 
     The returned per-file results support private reconciliation audits;
     only aggregate uncertainty counts are exposed by the build.
@@ -1630,6 +1675,19 @@ def aggregate_codex(results, daily, origin_map):
     reconciled = reconcile_codex_results(results)
     accounting = getattr(daily, "accounting", {}).get("codex")
     costs = getattr(daily, "codex_costs", None)
+    if indexed:
+        for rows in indexed.values():
+            for day, model, group, vector in rows:
+                bucket = daily[day][group]["codex"][model]
+                for i, value in enumerate(vector):
+                    bucket[i] += value
+                costs[day][group][model] += cost_usd(model, vector, day)
+        # Session files can come back, from a backup for example. The index has
+        # the whole total of their threads, so they are only reported.
+        returned = {label for label, (path, result) in reconciled.items() if _is_indexed(path, result, indexed)}
+        reconciled = {label: found for label, found in reconciled.items() if label not in returned}
+        accounting["estimatedTokens"] = sum(sum(row[3]) for rows in indexed.values() for row in rows)
+        accounting["returnedFiles"] = len(returned)
     for path, result in reconciled.values():
         origin = _codex_origin(Path(path).stem, result.get("meta"), origin_map)
         cache = result.get("_cache", {})
@@ -1670,11 +1728,14 @@ def _codex_thread(stem, meta):
 
 
 def _add_codex_history(results, daily):
-    """Add the public vectors and mark any returning files before reconciliation."""
+    """Add the public vectors and mark any returning files before reconciliation.
+
+    Returns the results that still count from the cache, and the settled threads.
+    """
     try:
         history = json.loads(CODEX_HISTORY.read_text())
     except FileNotFoundError:
-        return results
+        return results, {}
     stamp = history["stamp"]
     private = CACHE_DB.with_name("settled.json").read_bytes()
     if hashlib.sha256(private).hexdigest() != stamp["settled_sha256"]:
@@ -1686,7 +1747,7 @@ def _add_codex_history(results, daily):
     accounting["legacyCacheOnlyTokens"] += stamp["legacy"]
     tokens = 0
     for day, model, group, long, vector in history["rows"]:
-        if (len(vector) != N_FIELDS or not isinstance(long, bool) or _utc_day(day) != day
+        if (len(vector) != N_FIELDS or not isinstance(long, bool) or date.fromisoformat(day).isoformat() != day
                 or not isinstance(model, str) or group not in ("human", "automated")
                 or any(type(n) is not int or n < 0 for n in vector)):
             raise ValueError("invalid Codex history row")
@@ -1705,18 +1766,19 @@ def _add_codex_history(results, daily):
             if thread in settled:
                 result = dict(result, _settled=settled[thread])
             live[path] = result
-    return live
+    return live, settled
 
 
 def session_files():
     """{client: paths} of every session file that holds usage."""
-    return {"codex": _list_files(CODEX_ROOTS), "claude": _list_files([CLAUDE_ROOT])}
+    return {"codex": _list_files(CODEX_ROOTS), "claude": _list_files([CLAUDE_ROOT]),
+            "antigravity": antigravity.files()}
 
 
 def extract_daily(workers: int = 8):
     """Full extraction, always publishable with additive accounting metadata."""
     files = session_files()
-    return _extract_daily(files, set(openable(files["codex"] + files["claude"])), workers)
+    return _extract_daily(files, set(openable(sum(files.values(), []))), workers)
 
 
 def _extract_daily(files, may_open, workers):
@@ -1729,7 +1791,8 @@ def _extract_daily(files, may_open, workers):
         con, "codex", files["codex"], scan_codex_file, workers,
         algo=CODEX_SCAN_ALGO, may_open=may_open, closed=closed["codex"],
     )
-    aggregate_codex(_add_codex_history(codex_results, daily), daily, origin_map)
+    codex_results, settled = _add_codex_history(codex_results, daily)
+    aggregate_codex(codex_results, daily, origin_map, _load_codex_index(settled))
     claude_results = _scan_with_cache(
         con, "claudecode", files["claude"], scan_claude_file, workers,
         algo=CLAUDE_SCAN_ALGO, may_open=may_open, closed=closed["claude"],
@@ -1740,6 +1803,10 @@ def _extract_daily(files, may_open, workers):
         dedupe_claude_rows(claude_results, lambda p: _claude_origin(p, origin_map)),
         daily,
     )
+    conversations, unread = antigravity.read(con, files["antigravity"], may_open)
+    antigravity.add(conversations, daily)
+    daily.accounting["antigravity"] = {
+        "closedFiles": sum(map(os.path.exists, set(files["antigravity"]) - may_open)), "unreadFiles": unread}
     con.close()
     _merge_seed(daily)
     return daily
