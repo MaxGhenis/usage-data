@@ -922,7 +922,8 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
     reasons = set()
     unresolved = 0
     removed_baseline = 0
-    # Counters and requests so far, and the stretches that a jump has billed.
+    # Counters and requests so far, and the stretches billed without a request that
+    # explains them: a request that comes late counts without its part in those.
     earlier, requests, jumps = set(), set(), []
     for i, (ts, model, total, last, reset, place, _number) in enumerate(stream):
         fell = i and any(t < b for t, b in zip(total, stream[i - 1][2]))
@@ -944,12 +945,14 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
         went_on = False
         if last and any(last) and delta != last and known_baseline and not again and i >= max(inherited, left_out):
             start = tuple(t - l for t, l in zip(total, last))
-            went_on = (start in earlier or fell and not any(start)) and not any(
-                all(a <= b for a, b in zip(low, start)) and all(a <= b for a, b in zip(total, high)) for low, high in jumps
-            ) and not any(_same_counter(stream[i], parent["token_stream"][j])
-                          for parent in parents for j in _codex_totals(parent).get(tuple(total), []))
+            own = [max(0, n - sum(max(0, min(high[k], total[k]) - max(low[k], start[k])) for low, high in jumps))
+                   for k, n in enumerate(last)]
+            own[1] = min(own[:2])   # of the input, so never more than that
+            went_on = any(own) and (start in earlier or fell and not any(start)) and not any(
+                _same_counter(stream[i], parent["token_stream"][j])
+                for parent in parents for j in _codex_totals(parent).get(tuple(total), []))
             if went_on:
-                delta = list(last)
+                delta = own
         observed = _codex_vector(delta)
         tokens = sum(observed)
         billed = None
@@ -1014,9 +1017,10 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
                 # context-tier evidence; report the mismatch instead of failing.
                 if last is None:
                     doubts.add("missing_request_usage")
-                elif delta != last:
+                elif delta != last and not went_on:
                     doubts.add("delta_last_mismatch")
-                    jumps.append((tuple(baseline), tuple(total)))
+                if delta != last and not went_on:
+                    jumps.append((baseline, [t - n for t, n in zip(total, last or [0, 0, 0])]))
                 if _epoch_second(ts) is None:
                     doubts.add("invalid_event_timestamp")
                 billed = vector = _codex_vector(delta)

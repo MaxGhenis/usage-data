@@ -521,6 +521,16 @@ def test_shortened_return_can_hide_an_old_reset(tmp_path, refresh):
     assert result.accounting["codex"]["unresolvedTokens"] == 74
 
 
+def test_a_returning_session_that_repeats_old_lines_adds_nothing_and_says_so(tmp_path, refresh):
+    path = tmp_path / "parent.jsonl"
+    first = [metadata("parent"), context(), token([100, 0, 0], [100, 0, 0]), token([200, 0, 0], [100, 0, 0])]
+    run(tmp_path, {path: (2, OLD)}, {path: (3, v3(first))})
+    scan(path, first + [first[2], token([300, 0, 0], [100, 0, 0])])
+    result = refresh(path)
+    assert result[DAY]["human"]["codex"][MODEL] == [200, 0, 0, 0, 0]
+    assert result.accounting["codex"]["unresolvedTokens"] > 0
+
+
 def test_uncertain_amounts_and_dollars_split_across_both_sides(tmp_path):
     records = [metadata("fork", "missing"), context(), task(), token([100, 0, 10], [10, 0, 1])]
     public, report, _ = run(tmp_path, {}, {"fork.jsonl": (3, v3(records))})

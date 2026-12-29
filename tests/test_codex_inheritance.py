@@ -70,7 +70,7 @@ def total_daily(daily):
 
 def lines_of(*pairs):
     """Counter lines from (total, last) with one number each: that many input tokens, a second apart."""
-    return [token([total, 0, 0], [last, 0, 0], f"2026-07-02T01:{i // 60:02d}:{i % 60:02d}Z") for i, (total, last) in enumerate(pairs, 1)]
+    return [token([total, 0, 0], None if last is None else [last, 0, 0], f"2026-07-02T01:{i // 60:02d}:{i % 60:02d}Z") for i, (total, last) in enumerate(pairs, 1)]
 
 
 @pytest.mark.parametrize("pairs,expected,reported", [
@@ -84,6 +84,12 @@ def lines_of(*pairs):
     ([(100, 100), (900, 800), (100, 100), (900, 800), (950, 50)], 950, True),
     # Lines out of order: the jump to 300 has counted the request that comes after it.
     ([(100, 100), (300, 100), (200, 100), (400, 100)], 400, True),
+    # The same if the jump's own line doesn't give its request's size.
+    ([(100, 100), (300, None), (200, 100), (400, 100)], 400, True),
+    # The request that comes late reaches past the jump's unexplained part (200 to 250): only that part has counted.
+    ([(100, 100), (200, 100), (300, 50), (250, 150)], 400, False),
+    # Another starts in that part (200 to 300) and ends past it.
+    ([(100, 100), (200, 100), (400, 100), (350, 150)], 450, False),
     # A lower counter that nothing explains.
     ([(100, 100), (900, 800), (500, 7), (950, 50)], 950, True),
     # The same after a zero line: an old counter that goes on isn't a new count.
@@ -93,6 +99,13 @@ def test_a_counter_that_goes_back_counts_what_is_new(tmp_path, pairs, expected, 
     counted = extract.reconcile_codex_results({"a.jsonl": result})["a"][1]
     assert sum(summed(counted)) == expected
     assert ("counter_went_back" in counted["accounting"]["unresolvedReasons"]) == reported
+
+
+def test_what_a_jump_leaves_of_a_late_request_never_has_more_cached_than_input(tmp_path):
+    result = scan(tmp_path / "a.jsonl", [metadata("a"), context(), *[token(*pair, f"2026-07-02T01:00:0{i}Z") for i, pair in enumerate([
+        ([100, 0, 1], [100, 0, 1]), ([300, 0, 2], [100, 0, 1]), ([210, 100, 3], [110, 100, 2])])]])
+    counted = extract.reconcile_codex_results({"a.jsonl": result})["a"][1]
+    assert summed(counted) == [300, 0, 0, 10, 4]
 
 
 def test_a_copied_fall_counts_for_the_parent_only(tmp_path):
