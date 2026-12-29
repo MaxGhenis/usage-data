@@ -8,6 +8,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import access
+import extract
 
 
 @pytest.fixture(autouse=True)
@@ -17,3 +18,9 @@ def rules(tmp_path_factory, monkeypatch):
     path.write_text("def closed(paths):\n    return set()\n")
     monkeypatch.setattr(access, "RULES", path)
     return path
+
+
+@pytest.fixture(autouse=True)
+def no_index(tmp_path_factory, monkeypatch):
+    """The real codex_index.json isn't part of a made-up day."""
+    monkeypatch.setattr(extract, "CODEX_INDEX", tmp_path_factory.mktemp("index") / "codex_index.json")

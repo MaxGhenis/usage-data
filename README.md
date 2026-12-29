@@ -112,6 +112,26 @@ content, no file paths, no project names.
   For days whose transcripts rotated before the cache existed,
   `claude_history_seed.json` carries the Logpile ledger's deduplicated daily
   totals; per day, whichever source knows more tokens wins wholesale.
+- **Codex runs whose session files are gone.** Codex keeps one number per thread
+  in its own index (`state_5.sqlite`), all input plus output, and keeps it when
+  the session file is deleted. `codex_index.py` turns those numbers into
+  `codex_index.json`, by hand. `accounting.codex.estimatedTokens` says how many
+  tokens that is.
+  - The number of tokens is Codex's own. Where a session file still exists, the
+    two agree within 1% overall. Helpers of Codex 0.159 can't be compared that
+    way, because their files are gone. That their totals leave out the parent's is
+    inferred: many have fewer tokens than the parent had by then, as estimated
+    from the time. Threads that a person forked weren't checked.
+  - Three things are estimates. The shares of input, repeated input and output
+    come from the runs of the same model that still have their counters, or of
+    the same tier (all `sol` models, for example) if there are fewer than 1,000.
+    A thread that ran past midnight (UTC) is divided by the time. Long requests
+    can't be told apart, so all have the ordinary rate.
+  - These threads count from the index only. A session file with the id of one, in
+    its name or in its first line, doesn't count, even if it names another thread
+    as well. `accounting.codex.returnedFiles` says how many such sessions the scan
+    has seen. If Codex goes on with such a thread, its number in the index grows, and
+    the next run of `codex_index.py` takes that over.
 - **Coverage:** `~/.codex{,-2,-3,-4}/{sessions,archived_sessions}`, the same
   two folders anywhere under `~/.subfleet/lanes/codex-*`, OpenClaw codex
   homes, and `~/.claude/projects` (including `subagents/` transcripts).
@@ -247,6 +267,8 @@ uv run --no-project --with pytest --with hypothesis python -m pytest -q
   files, also in random sequences, and only new and changed files are read.
 - `tests/test_access.py`: closed files are never opened, are counted, and keep
   an earlier result; without rules that work, nothing is opened or written.
+- `tests/test_codex_index.py`: runs without a session file add up to exactly
+  what Codex's index says, count once, and name no thread in public.
 - `tests/test_accounting_properties.py`: every billed Claude request is
   counted exactly once at its billed vector, per-day totals equal the sum
   over unique requests, the result is independent of file order, and no model

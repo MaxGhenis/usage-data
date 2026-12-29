@@ -73,6 +73,7 @@ cache.
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import multiprocessing
 import os
@@ -94,6 +95,7 @@ TRACKER_DIR = Path(__file__).resolve().parent
 CACHE_DB = TRACKER_DIR / "scan-cache.sqlite"
 LOGPILE_DB = HOME / "logpile" / "logpile.db"
 SEED_PATH = TRACKER_DIR / "claude_history_seed.json"
+CODEX_INDEX = TRACKER_DIR / "codex_index.json"
 
 CODEX_ROOTS = [
     home_dir / sub
@@ -1587,8 +1589,41 @@ class DailyUsage(defaultdict):
                            "claude": {"closedFiles": 0}}
 
 
-def aggregate_codex(results, daily, origin_map):
+def _load_codex_index():
+    """{thread: its rows} of the runs that codex_index.py counted: [day, model, group, vector].
+
+    The public file holds their sum, the private one names the threads. One
+    without the other, or two that don't match, stop the build.
+    """
+    try:
+        index = json.loads(CODEX_INDEX.read_text())
+    except FileNotFoundError:
+        return {}
+    private = CACHE_DB.with_name("indexed-threads.json").read_bytes()
+    if hashlib.sha256(private).hexdigest() != index["stamp"]["threads_sha256"]:
+        raise ValueError("indexed-threads.json was not made with this codex_index.json")
+    threads, total = json.loads(private), defaultdict(lambda: [0] * N_FIELDS)
+    for rows in threads.values():
+        for day, model, group, vector in rows:
+            if (len(vector) != N_FIELDS or any(type(n) is not int or n < 0 for n in vector)
+                    or group not in ("human", "automated") or date.fromisoformat(day).isoformat() != day):
+                raise ValueError("invalid row in indexed-threads.json")
+            total[day, model, group] = [a + b for a, b in zip(total[day, model, group], vector)]
+    if sorted([*key, vector] for key, vector in total.items()) != sorted(index["rows"]):
+        raise ValueError("codex_index.json is not the sum of its threads")
+    return threads
+
+
+def _is_indexed(path, result, indexed):
+    """Whether a session file belongs to a thread that the index counts, by any id in its name or by its first line."""
+    named = {found.group() for found in _UUID.finditer(Path(path).stem)}
+    return bool({*named, (result.get("meta") or {}).get("session_id")} & indexed.keys())
+
+
+def aggregate_codex(results, daily, origin_map, indexed=None):
     """Price reconciled requests before adding them to existing daily buckets.
+
+    ``indexed`` holds the threads that Codex's index counts (_load_codex_index).
 
     The returned per-file results support private reconciliation audits;
     only aggregate uncertainty counts are exposed by the build.
@@ -1596,6 +1631,19 @@ def aggregate_codex(results, daily, origin_map):
     reconciled = reconcile_codex_results(results)
     accounting = getattr(daily, "accounting", {}).get("codex")
     costs = getattr(daily, "codex_costs", None)
+    if indexed:
+        for rows in indexed.values():
+            for day, model, group, vector in rows:
+                bucket = daily[day][group]["codex"][model]
+                for i, value in enumerate(vector):
+                    bucket[i] += value
+                costs[day][group][model] += cost_usd(model, vector, day)
+        # Session files can come back, from a backup for example. The index has
+        # the whole total of their threads, so they are only reported.
+        returned = {label for label, (path, result) in reconciled.items() if _is_indexed(path, result, indexed)}
+        reconciled = {label: found for label, found in reconciled.items() if label not in returned}
+        accounting["estimatedTokens"] = sum(sum(row[3]) for rows in indexed.values() for row in rows)
+        accounting["returnedFiles"] = len(returned)
     for path, result in reconciled.values():
         origin = _codex_origin(Path(path).stem, result.get("meta"), origin_map)
         cache = result.get("_cache", {})
@@ -1648,7 +1696,7 @@ def _extract_daily(files, may_open, workers):
         con, "codex", files["codex"], scan_codex_file, workers,
         algo=CODEX_SCAN_ALGO, may_open=may_open, closed=closed["codex"],
     )
-    aggregate_codex(codex_results, daily, origin_map)
+    aggregate_codex(codex_results, daily, origin_map, _load_codex_index())
     claude_results = _scan_with_cache(
         con, "claudecode", files["claude"], scan_claude_file, workers,
         algo=CLAUDE_SCAN_ALGO, may_open=may_open, closed=closed["claude"],
