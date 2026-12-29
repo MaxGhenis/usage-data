@@ -1777,7 +1777,7 @@ def _add_codex_history(results, daily):
             meta = result.get("meta", {})
             thread = _codex_thread(Path(path).stem, meta)
             key = _settled_key(Path(path).stem, thread, meta)
-            if thread in threads and key in (None, *settled):
+            if thread in threads and (key is None or key in settled):
                 result = dict(result, _settled=settled.get(key))
             live[path] = result
     return live, counted
@@ -1786,10 +1786,12 @@ def _add_codex_history(results, daily):
 def _settled_key(stem, thread, meta):
     """What settled.json calls a file: its thread, or <thread>_<file id> after a revert, which begins a file of its own.
 
-    None for a file after a revert whose name doesn't show its id. It could be a settled one or a new one.
+    None for a file after a revert whose name isn't the one that Codex gave it. It could be a settled one or a new one.
     """
     file = _codex_file_id(stem, {**meta, "session_id": thread})
-    return file and (thread if file == thread else f"{thread}_{file}")
+    if file == thread:
+        return thread
+    return f"{thread}_{file}" if file and _UUID.fullmatch(file) else None
 
 
 def session_files():

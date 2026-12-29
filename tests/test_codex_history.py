@@ -31,6 +31,7 @@ def test_decoder_lines_and_split_uncertainty():
     ]
 
 
+NAME = "rollout-2026-07-02T01-00-00-0197c5e6-0000-7000-8000-000000000001"
 DAY, LATER = "2026-07-02", "2026-09-02"
 OLD = {"daily": {DAY: {MODEL: [999999, 0, 0, 0, 1]}}}
 ORIGINS = {"parent": "human"}
@@ -258,8 +259,9 @@ def test_a_file_after_a_revert_counts_from_its_own_start(tmp_path, refresh, monk
     assert sum(after[LATER]["automated"]["codex"][MODEL]) == 31
 
 
-def test_a_file_after_a_revert_is_left_out_if_its_name_does_not_say_which(tmp_path, refresh):
-    thread, first, odd = NAME[-36:], tmp_path / f"{NAME}.jsonl", tmp_path / "backup.jsonl"
+@pytest.mark.parametrize("name", ["backup", f"{NAME}_{NAME[-36:-1]}9_backup"])
+def test_a_file_after_a_revert_is_left_out_if_its_name_does_not_say_which(tmp_path, refresh, name):
+    thread, first, odd = NAME[-36:], tmp_path / f"{NAME}.jsonl", tmp_path / f"{name}.jsonl"
     run(tmp_path, {first: (2, OLD)}, {first: (3, v3([metadata(thread), context(), *counters([[200, 0, 4]], DAY)[0]]))})
     scan(odd, [reverted(thread, thread, 0, LATER), context(), *counters([[30, 0, 1]], LATER)[0]])
     after = refresh(odd)
@@ -572,7 +574,6 @@ def test_an_archive_without_counters_does_not_erase_old_usage(tmp_path, monkeypa
     assert public["stamp"]["unresolved"]["counted"] == sessions["sample"]["tokens"] == 1000000
 
 
-NAME = "rollout-2026-07-02T01-00-00-0197c5e6-0000-7000-8000-000000000001"
 
 
 @pytest.mark.parametrize("change", ["no header", "counter went back"])
