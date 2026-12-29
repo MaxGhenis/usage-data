@@ -1,7 +1,9 @@
 """Made-up session files are all open, unless a test says otherwise."""
 
 import sys
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,3 +35,9 @@ def no_index(tmp_path_factory, monkeypatch):
 def no_antigravity(monkeypatch):
     """Nor are this machine's Antigravity conversations."""
     monkeypatch.setattr(antigravity, "ROOTS", {})
+
+
+@pytest.fixture(autouse=True)
+def no_waiting(monkeypatch):
+    """read_logpile() still tries three times, but doesn't wait six seconds for a ledger that a test doesn't have."""
+    monkeypatch.setattr(extract, "time", SimpleNamespace(**{**vars(time), "sleep": lambda seconds: None}))
