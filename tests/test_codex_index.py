@@ -290,6 +290,10 @@ def test_a_settled_helper_counts_its_new_work_even_if_it_begins_with_an_indexed_
     place.session(name(2), name(1), [50, 0, 0], [75, 0, 0])
     daily = place.read()
     assert total(daily) == 750 + 100 + 25 and daily.accounting["codex"]["returnedFiles"] == 0
+    # A name with the id of an indexed thread as well is its backup, whichever comes first.
+    place.session(f"{name(2)}-rollout-{name(1)}", name(1), [100, 0, 0], first_line=False)
+    daily = place.read()
+    assert total(daily) == 750 + 100 + 25 and daily.accounting["codex"]["returnedFiles"] == 1
 
 
 def test_the_refresh_adds_the_file_and_the_page_says_so(place, monkeypatch):

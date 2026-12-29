@@ -119,10 +119,11 @@ content, no file paths, no project names.
   `codex_index.json`, by hand. `accounting.codex.estimatedTokens` says how many
   tokens that is.
   - The number of tokens is Codex's own. Where a session file still exists, the
-    two agree within 1% overall. Helpers of Codex 0.159 can't be compared that
-    way, because their files are gone. That their totals leave out the parent's is
-    inferred: many have fewer tokens than the parent had by then, as estimated
-    from the time. Threads that a person forked weren't checked.
+    two agree within 1% overall. A helper's total starts at zero: Codex drops the
+    parent's counters when the parent's history is paged (0.153 to 0.159 in
+    `agent/control/spawn.rs`), and all parents of these helpers have paged
+    histories. The 1,380 helpers whose counters September's cache still has all
+    started at zero. Threads that a person forked weren't checked.
   - Three things are estimates. The shares of input, repeated input and output
     come from the runs of the same model that still have their counters, or of
     the same tier (all `sol` models, for example) if there are fewer than 1,000.
@@ -215,11 +216,16 @@ converts it. If there is such an archive, the tool writes its report but no
 
 Install the private `settled.json` beside the scan cache before publishing
 only `codex_history.json` beside `extract.py`. The refresh stops if either
-required file cannot be read or if the two were not made together. A thread that
-Codex's index has too counts from the settled history, which knows its requests.
-When a session returns, only increases beyond its saved total count. Where only daily amounts survived, that total is an
-estimate. A reset makes the cutoff ambiguous, so a returning session with
-a known reset is left out and reported as unresolved.
+required file cannot be read or if the two were not made together.
+
+Codex's index also has 2,082 of the threads that September's cache saw. They
+count from the settled history, which knows their requests. What 22 of them did
+after September's cache was saved, 51 million tokens, isn't counted.
+
+When a session returns, only increases beyond its saved total count. Where only
+daily amounts survived, that total is an estimate. A reset makes the cutoff
+ambiguous, so a returning session with a known reset is left out and reported as
+unresolved.
 
 ### Known gaps in the Codex counts
 

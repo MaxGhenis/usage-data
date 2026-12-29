@@ -1664,11 +1664,14 @@ def _is_counted(total):
 
 
 def _is_indexed(path, result, indexed):
-    """Whether a session file belongs to a thread that the index counts, by any id in its name or by its first line."""
-    if "_settled" in result and _is_counted(result["_settled"]):
-        return False    # a thread of the settled history, whatever its copied lines say
-    named = {found.group() for found in _UUID.finditer(Path(path).stem)}
-    return bool({*named, (result.get("meta") or {}).get("session_id")} & indexed.keys())
+    """Whether a session file belongs to a thread that the index counts, by any id in its name or by its first line.
+
+    A settled thread's file can begin with the first line of its parent, so there only the name counts.
+    """
+    ids = {found.group() for found in _UUID.finditer(Path(path).stem)}
+    if not ("_settled" in result and _is_counted(result["_settled"])):
+        ids.add((result.get("meta") or {}).get("session_id"))
+    return bool(ids & indexed.keys())
 
 
 def aggregate_codex(results, daily, origin_map, indexed=None):
