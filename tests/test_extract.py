@@ -348,7 +348,6 @@ class TestClaudeScanner:
         assert scan_claude_file(str(f))["rows"] == []
 
 
-
 class TestClaudeSideCalls:
     """Calls that a request's top-level usage leaves out: an advisor's and a compaction's."""
 
@@ -385,6 +384,17 @@ class TestClaudeSideCalls:
         lines = [self._line([self.MAIN], out=1), done, done]
         assert self._count(tmp_path, {"a.jsonl": lines, "resumed.jsonl": lines}) == {
             "claude-opus-5-6": [4, 10, 0, 900, 26], "claude-fable-5-2": [2 * 176236, 0, 0, 0, 2 * 12059]}
+
+    def test_a_copy_made_by_a_compaction_adds_nothing(self, tmp_path):
+        """Claude Code 2.1.321 repeats the last request in the continued file, with zeros at the top level only."""
+        line = json.loads(self._line([self.MAIN, self.ADVISOR]))
+        copy = json.loads(json.dumps(line))
+        copy["message"]["usage"].update({
+            "input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+            "cache_creation": {"ephemeral_5m_input_tokens": 10, "ephemeral_1h_input_tokens": 0}})
+        for names in (("a.jsonl", "z.jsonl"), ("z.jsonl", "a.jsonl")):
+            assert self._count(tmp_path, {names[0]: [json.dumps(line)], names[1]: [json.dumps(copy)]}) == {
+                "claude-opus-5-6": [4, 10, 0, 900, 26], "claude-fable-5-2": [176236, 0, 0, 0, 12059]}
 
     def test_two_requests_count_their_calls_separately(self, tmp_path):
         lines = [self._line([self.MAIN, self.ADVISOR], rid=r) for r in ("r1", "r2")]
