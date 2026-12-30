@@ -157,6 +157,8 @@ CODEX_HISTORY_VERSION = 5  # the fixed boundary between settled and live cache r
 CODEX_SCAN_ALGO = 5  # v3: counters kept, requests priced; v5: whose counter each one is
 CLAUDE_SCAN_ALGO = 3  # v2: fast-mode requests scanned as "<model>-fast"; v3: advisor and compaction calls
 
+SAVE_EVERY = 1000  # files scanned between two commits of the cache
+
 HUMAN_ORIGINS = {"human_direct", "human_delegated"}
 
 
@@ -1315,7 +1317,7 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open
 
     if todo:
         with closing(_scan_files(scan_fn, [t[0] for t in todo], workers)) as scanned:
-            for (p, size, mtime), (_path, res) in zip(todo, scanned):
+            for n, ((p, size, mtime), (_path, res)) in enumerate(zip(todo, scanned), 1):
                 if res is None:
                     res = {}
                 results[p] = res
@@ -1328,6 +1330,8 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open
                      json.dumps({k: v for k, v in res.items() if k != "events"}), algo),
                 )
                 res["_cache"] = {"algo": algo, "present": True}
+                if n % SAVE_EVERY == 0:
+                    con.commit()    # a new algo reads every file, and a stopped scan goes on from here
         con.commit()
 
     # Rotated/archived files: keep cached results, marked absent.
