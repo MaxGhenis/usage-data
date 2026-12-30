@@ -47,10 +47,10 @@ content, no file paths, no project names.
   on from an earlier value, for example when two programs have one thread open.
   Then a request counts with its own size if its total minus that size is a
   value that the file has shown before, or zero after a fall. It must not stand
-  in the file twice, in the parent's file, or in a stretch that a jump of the
-  total has counted already. If a total goes down in any other way, it adds
-  nothing until it catches up, and the file is reported. Rate-limit-only updates
-  are ignored.
+  in the file twice or in the parent's file. If a jump of the total has counted
+  part of it already, only the rest counts. If a total goes down in any other
+  way, it adds nothing until it catches up, and the file is reported.
+  Rate-limit-only updates are ignored.
 - **What the scanner finds uncertain is published and reported.** It doesn't
   notice every case: see [known gaps](#known-gaps-in-the-codex-counts).
   `accounting.codex` in `usage.json` holds `unresolvedFiles` and
