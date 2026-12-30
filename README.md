@@ -85,6 +85,13 @@ content, no file paths, no project names.
   resumed sessions copy history into new transcript files (usually
   verbatim, occasionally truncated), and the pick must not depend on
   which file sorts last.
+- **Calls inside a Claude request.** Claude Code can ask a second model, the
+  advisor, for advice in the middle of a request. The request's top-level usage
+  [leaves the advisor's tokens out](https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool)
+  and lists them under `iterations`. They count under the advisor's model, at
+  its rates. A compaction inside a request is listed the same way and counts
+  under the request's model. Session files that were gone before this rule
+  (version 3 of the Claude scan) keep their results without these calls.
 - **Cache-creation captured.** Claude prompt-cache writes are priced at the
   5m/1h write rates; cache reads at the cache-hit rate.
 - **Pricing** uses public list prices for the standard tier, without Batch or

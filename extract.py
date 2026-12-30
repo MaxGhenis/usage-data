@@ -155,7 +155,7 @@ N_FIELDS = 5
 # name.
 CODEX_HISTORY_VERSION = 5  # the fixed boundary between settled and live cache rows
 CODEX_SCAN_ALGO = 5  # v3: counters kept, requests priced; v5: whose counter each one is
-CLAUDE_SCAN_ALGO = 2  # v2: fast-mode requests scanned as "<model>-fast"
+CLAUDE_SCAN_ALGO = 3  # v2: fast-mode requests scanned as "<model>-fast"; v3: advisor and compaction calls
 
 HUMAN_ORIGINS = {"human_direct", "human_delegated"}
 
@@ -1072,6 +1072,41 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
 # ─────────────────────────────────────────────────────────
 # Claude scanner
 # ─────────────────────────────────────────────────────────
+def _claude_vector(usage):
+    """[input, 5m cache write, 1h cache write, cache read, output] of a usage block."""
+    count = lambda block, name: int(block.get(name, 0) or 0)
+    split = usage.get("cache_creation") or {}
+    cw5 = count(split, "ephemeral_5m_input_tokens")
+    cw1 = count(split, "ephemeral_1h_input_tokens")
+    if cw5 + cw1 == 0:
+        cw5 = count(usage, "cache_creation_input_tokens")  # no breakdown -> assume 5m
+    return [count(usage, "input_tokens"), cw5, cw1,
+            count(usage, "cache_read_input_tokens"), count(usage, "output_tokens")]
+
+
+# Calls inside a request that its top-level usage leaves out. Anthropic bills an
+# advisor at the rates of its own model, and a compaction at the request's.
+CLAUDE_SIDE_CALLS = {"advisor_message", "compaction"}
+
+
+def _claude_side_calls(key, day, model, usage):
+    """One row for each such call, with its place in the request as part of its key.
+
+    A request's later records repeat its calls in the same places, so each
+    call counts once, like the request.
+    """
+    calls = usage.get("iterations")
+    for place, call in enumerate(calls if isinstance(calls, list) else ()):
+        if not isinstance(call, dict) or call.get("type") not in CLAUDE_SIDE_CALLS:
+            continue
+        name = call.get("model")
+        if name and call.get("speed") == "fast":
+            name = f"{name}-fast"
+        if not name:
+            name = model if call["type"] == "compaction" else "(unknown)"
+        yield f"{key}#{place}", day, name, _claude_vector(call)
+
+
 def scan_claude_file(path: str):
     """One transcript -> rows [(dedup_key, day, model, [5])].
 
@@ -1103,24 +1138,9 @@ def scan_claude_file(path: str):
                 mid = msg.get("id")
                 rid = obj.get("requestId")
                 key = f"{mid}:{rid}" if (mid and rid) else (obj.get("uuid") or f"{os.path.basename(path)}:{i}")
-                cw_total = int(usage.get("cache_creation_input_tokens", 0) or 0)
-                cc = usage.get("cache_creation") or {}
-                cw5 = int(cc.get("ephemeral_5m_input_tokens", 0) or 0)
-                cw1 = int(cc.get("ephemeral_1h_input_tokens", 0) or 0)
-                if cw5 + cw1 == 0:
-                    cw5 = cw_total  # no breakdown -> assume 5m
-                rows.append((
-                    key,
-                    (obj.get("timestamp") or "")[:10],
-                    model,
-                    [
-                        int(usage.get("input_tokens", 0) or 0),
-                        cw5,
-                        cw1,
-                        int(usage.get("cache_read_input_tokens", 0) or 0),
-                        int(usage.get("output_tokens", 0) or 0),
-                    ],
-                ))
+                day = (obj.get("timestamp") or "")[:10]
+                rows.append((key, day, model, _claude_vector(usage)))
+                rows.extend(_claude_side_calls(key, day, model, usage))
     except OSError:
         return None
     return {"rows": rows}
