@@ -396,6 +396,33 @@ class TestClaudeSideCalls:
             assert self._count(tmp_path, {names[0]: [json.dumps(line)], names[1]: [json.dumps(copy)]}) == {
                 "claude-opus-5-6": [4, 10, 0, 900, 26], "claude-fable-5-2": [176236, 0, 0, 0, 12059]}
 
+    @pytest.mark.parametrize("splits, expected", [
+        ([(0, 1508), (0, 903)], [0, 2411]),         # as Claude Code writes it: the top level has only the first
+        ([(0, 1508), (903, 0)], [903, 1508]),
+        ([(0, 1508), None], [903, 1508]),           # a part without one: the rest of the total at 5 minutes
+        ([(0, 1508), (0, 9000)], [0, 2411]),        # never more than the total
+        ([(0, 0), (0, 0)], [2411, 0]),
+    ])
+    def test_cache_writes_after_an_advisors_call_count(self, tmp_path, splits, expected):
+        line = json.loads(_claude_line("2026-12-28T10:00:00.000Z", "claude-opus-5-6", "m1", "r1", 4, 2411, 553892, 431))
+        parts = [{"type": "message", "input_tokens": 2, "output_tokens": 1} for _ in splits]
+        for part, split in zip(parts, splits):
+            if split:
+                part["cache_creation"] = dict(zip(("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"), split))
+        line["message"]["usage"].update(cache_creation={"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 1508},
+                                        iterations=[parts[0], self.ADVISOR, parts[1]])
+        counted = self._count(tmp_path, {"a.jsonl": [json.dumps(line)]})
+        assert counted["claude-opus-5-6"] == [4, *expected, 553892, 431]
+        assert counted["claude-fable-5-2"] == [176236, 0, 0, 0, 12059]
+
+    @pytest.mark.parametrize("total, expected", [(0, [0, 0]), (None, [3, 7]), (10, [3, 7]), (6, [0, 6]), (12, [5, 7])])
+    def test_the_total_of_the_cache_writes_counts(self, total, expected):
+        """Zero in the copy that a compaction makes; without a total, the split is all there is."""
+        usage = {"cache_creation": {"ephemeral_5m_input_tokens": 3, "ephemeral_1h_input_tokens": 7}}
+        if total is not None:
+            usage["cache_creation_input_tokens"] = total
+        assert extract._claude_vector(usage) == [0, *expected, 0, 0]
+
     def test_two_requests_count_their_calls_separately(self, tmp_path):
         lines = [self._line([self.MAIN, self.ADVISOR], rid=r) for r in ("r1", "r2")]
         assert self._count(tmp_path, {"a.jsonl": lines})["claude-fable-5-2"] == [2 * 176236, 0, 0, 0, 2 * 12059]

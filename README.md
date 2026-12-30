@@ -93,7 +93,10 @@ content, no file paths, no project names.
   under the request's model. Session files that were gone before this rule
   (version 3 of the Claude scan) keep their results without these calls.
 - **Cache-creation captured.** Claude prompt-cache writes are priced at the
-  5m/1h write rates; cache reads at the cache-hit rate.
+  5m/1h write rates; cache reads at the cache-hit rate. The request's total of
+  cache writes counts, and its 5m/1h split only sets the share of each rate: in
+  a request with an advisor's call, the top-level split covers just the part
+  before the call.
 - **Pricing** uses public list prices for the standard tier, without Batch or
   Flex discounts. A price row applies only to its own model id (plus date
   stamps and Codex variants such as `-codex`), so a new generation such as

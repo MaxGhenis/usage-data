@@ -155,7 +155,7 @@ N_FIELDS = 5
 # name.
 CODEX_HISTORY_VERSION = 5  # the fixed boundary between settled and live cache rows
 CODEX_SCAN_ALGO = 5  # v3: counters kept, requests priced; v5: whose counter each one is
-CLAUDE_SCAN_ALGO = 3  # v2: fast-mode requests scanned as "<model>-fast"; v3: advisor and compaction calls
+CLAUDE_SCAN_ALGO = 3  # v2: fast-mode requests scanned as "<model>-fast"; v3: advisor and compaction calls, all cache writes
 
 SAVE_EVERY = 1000  # files scanned between two commits of the cache
 
@@ -1075,13 +1075,26 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
 # Claude scanner
 # ─────────────────────────────────────────────────────────
 def _claude_vector(usage):
-    """[input, 5m cache write, 1h cache write, cache read, output] of a usage block."""
+    """[input, 5m cache write, 1h cache write, cache read, output] of a usage block.
+
+    The total of the cache writes counts, and the split only says how much of it
+    is billed at the 1-hour rate. In a request with an advisor's call, the
+    top-level split covers just the part before the call, but each part (an
+    iteration of type "message") has its own. In the copy of a request that
+    Claude Code makes when it compacts, only the split isn't zero.
+    """
     count = lambda block, name: int(block.get(name, 0) or 0)
-    split = usage.get("cache_creation") or {}
-    cw5 = count(split, "ephemeral_5m_input_tokens")
-    cw1 = count(split, "ephemeral_1h_input_tokens")
-    if cw5 + cw1 == 0:
-        cw5 = count(usage, "cache_creation_input_tokens")  # no breakdown -> assume 5m
+    parts = usage.get("iterations")
+    splits = [part.get("cache_creation") for part in (parts if isinstance(parts, list) else ())
+              if isinstance(part, dict) and part.get("type") == "message"]
+    if not splits or not all(isinstance(split, dict) for split in splits):
+        splits = [usage.get("cache_creation") or {}]
+    cw5, cw1 = (sum(count(split, name) for split in splits)
+                for name in ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"))
+    if usage.get("cache_creation_input_tokens") is not None:
+        total = count(usage, "cache_creation_input_tokens")
+        cw1 = min(cw1, total)
+        cw5 = total - cw1       # without a split, all of it
     return [count(usage, "input_tokens"), cw5, cw1,
             count(usage, "cache_read_input_tokens"), count(usage, "output_tokens")]
 
