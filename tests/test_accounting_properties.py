@@ -4,8 +4,7 @@ Invariants (they hold for every input):
 
 1. Each billed request (message.id, requestId) is counted exactly once,
    however many stream snapshots, verbatim copies or truncated copies of
-   it exist, whichever files they sit in and whether or not each of them
-   has the request id.
+   it exist and whichever files they sit in.
 2. A day's total equals the sum over that day's unique requests of the
    billed (most complete) record; so does its cost.
 3. The result does not depend on file names, line order or which origin
@@ -93,10 +92,6 @@ def corpora(draw, realistic=True):
     realistic=False: additionally, copies with arbitrary vectors, days and
     models, so no record need dominate the others.
 
-    Some records lack their request id, as when the response had no header
-    with it. A request's key then is its message's id, unless another record
-    has both.
-
     Each file gets an origin, and every file two independent line orders
     and two independent name orders, for the order-independence checks.
     """
@@ -107,7 +102,8 @@ def corpora(draw, realistic=True):
         day = draw(st.sampled_from(DAYS))
         model = draw(st.sampled_from(MODELS))
         final = [draw(_count) for _ in range(N_FIELDS)]
-        requests.append({"day": day, "model": model, "final": final})
+        requests.append({"key": f"{mid}:{rid}", "day": day, "model": model,
+                         "final": final})
         home = draw(st.integers(0, N_FILES - 1))
         for _ in range(draw(st.integers(0, 2))):
             placeholder = final[:4] + [min(1, final[4])]
@@ -129,11 +125,6 @@ def corpora(draw, realistic=True):
                     draw(st.sampled_from(MODELS)), mid, rid,
                     [draw(_count) for _ in range(N_FIELDS)],
                 ))
-    records = [(*r[:4], draw(st.sampled_from([r[4], r[4], None])), r[5]) for r in records]
-    keys = {mid: mid for _, _, _, mid, _, _ in records}
-    keys.update({mid: f"{mid}:{rid}" for _, _, _, mid, rid, _ in records if rid})
-    for i, request in enumerate(requests):
-        request["key"] = keys[f"msg_{i}"]
     files = [
         [_record(d, m, mid, rid, v) for f, d, m, mid, rid, v in records if f == idx]
         for idx in range(N_FILES)
@@ -143,8 +134,8 @@ def corpora(draw, realistic=True):
     ]
     names = [draw(st.permutations(range(N_FILES))) for _ in range(2)]
     origins = [draw(st.sampled_from(ORIGINS)) for _ in range(N_FILES)]
-    return {"requests": requests, "records": records, "keys": keys,
-            "line_orders": line_orders, "names": names, "origins": origins}
+    return {"requests": requests, "records": records, "line_orders": line_orders,
+            "names": names, "origins": origins}
 
 
 def _run_pipeline(files, name_order, origins):
@@ -202,7 +193,7 @@ def test_dedup_invariants_hold_for_arbitrary_records(c):
     picked, _ = _run_pipeline(c["line_orders"][0], c["names"][0], c["origins"])
     by_key = defaultdict(list)
     for f, d, m, mid, rid, v in c["records"]:
-        by_key[c["keys"][mid]].append((d, c["origins"][f], m, v))
+        by_key[f"{mid}:{rid}"].append((d, c["origins"][f], m, v))
 
     # Exactly one pick per request, with the day, origin and model of one of its records.
     assert sorted(picked) == sorted(by_key)

@@ -83,12 +83,13 @@ content, no file paths, no project names.
   transcripts stream several usage snapshots per request (the first is a
   placeholder with `output_tokens≈1`; the last normally carries the billed
   totals, but [some files lack it](https://github.com/anthropics/claude-code/issues/84223),
-  and such a request counts with too little output),
-  resumed sessions copy history into new transcript files (usually
+  and such a request can count with too little output),
+  a session's history can be copied into a new transcript file (usually
   verbatim, occasionally truncated), and the pick must not depend on
   which file sorts last. Where another record of the request shows more of one
   kind of token, that count is taken from it. A record without a request id
-  counts with its message's request.
+  counts as a request of its own (2 of 14.6 million records on 2026-12-30, each
+  the only one of its message).
 - **Calls inside a Claude request.** Claude Code can ask a second model, the
   advisor, for advice in the middle of a request. The request's top-level usage
   [leaves the advisor's tokens out](https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool)
@@ -100,7 +101,8 @@ content, no file paths, no project names.
   5m/1h write rates; cache reads at the cache-hit rate. The request's total of
   cache writes counts, and its 5m/1h split only sets the share of each rate: in
   a request with an advisor's call, the top-level split covers just the part
-  before the call.
+  before the call. Where the total is missing or zero, as in the copy of a
+  request that Claude Code makes when it compacts, the split is the count.
 - **Pricing** uses public list prices for the standard tier, without Batch or
   Flex discounts. A price row applies only to its own model id (plus date
   stamps and Codex variants such as `-codex`), so a new generation such as

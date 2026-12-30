@@ -1157,7 +1157,7 @@ def scan_claude_file(path: str):
                     model = f"{model}-fast"
                 mid = msg.get("id")
                 rid = obj.get("requestId")
-                key = f"{mid}:{rid}" if (mid and rid) else (mid or obj.get("uuid") or f"{os.path.basename(path)}:{i}")
+                key = f"{mid}:{rid}" if (mid and rid) else (obj.get("uuid") or f"{os.path.basename(path)}:{i}")
                 day = (obj.get("timestamp") or "")[:10]
                 rows.append((key, day, model, _claude_vector(usage)))
                 # The records of a message share its id even where one has no request id.
@@ -1665,8 +1665,7 @@ def dedupe_claude_rows(claude_results, origin_for_path):
 
     {key: (day, origin, model, vector)} for each (message.id, requestId):
     day, origin and model of the most complete record (_snapshot_rank) and
-    the most that its records show (_most_complete). A record without a
-    request id counts with its message's one request. Until 2026-09-28
+    the most that its records show (_most_complete). Until 2026-09-28
     the LAST record in path-then-line order won, which picked a truncated
     resume copy over the billed record whenever the copy's file sorted
     later (July 2026: -$40 at list prices).
@@ -1684,17 +1683,6 @@ def dedupe_claude_rows(claude_results, origin_for_path):
                 vectors[key] = _most_complete(vectors.get(key, cur[3]), v)
             if cur is None or _snapshot_rank(*row) > _snapshot_rank(*cur):
                 picked[key] = row
-    alone = {key for key in picked if ":" not in key}   # the message's id, without a request's
-    requests = defaultdict(list)
-    for key in picked if alone else ():
-        message, found, _ = key.partition(":")
-        if found and message in alone:
-            requests[message].append(key)
-    for message, keys in requests.items():
-        if len(keys) == 1:
-            key, row, cur = keys[0], picked.pop(message), picked[keys[0]]
-            vectors[key] = _most_complete(vectors.get(key, cur[3]), vectors.pop(message, row[3]))
-            picked[key] = max(row, cur, key=lambda r: _snapshot_rank(*r))
     for key, v in vectors.items():
         picked[key] = (*picked[key][:3], v)
     return picked

@@ -471,26 +471,23 @@ class TestClaudeSideCalls:
             "claude-opus-5-6-fast"}
 
     @pytest.mark.parametrize("without", [{"a.jsonl", "b.jsonl"}, {"a.jsonl"}, {"b.jsonl"}])
-    @pytest.mark.parametrize("one_file", [False, True])
-    @pytest.mark.parametrize("outputs", [(26, 26), (1, 26), (26, 1)])
-    def test_records_without_a_request_id_share_the_message(self, tmp_path, without, one_file, outputs):
+    def test_records_without_a_request_id_share_the_message(self, tmp_path, without):
         files = {}
-        for name, out in zip(("a.jsonl", "b.jsonl"), outputs):
-            line = json.loads(self._line([self.MAIN, self.ADVISOR], out=out))
+        for name in ("a.jsonl", "b.jsonl"):
+            line = json.loads(self._line([self.MAIN, self.ADVISOR]))
             line["uuid"] = name
             if name in without:
                 del line["requestId"]
-            files.setdefault("a.jsonl" if one_file else name, []).append(json.dumps(line))
-        assert self._count(tmp_path, files) == {
-            "claude-opus-5-6": [4, 10, 0, 900, 26], "claude-fable-5-2": [176236, 0, 0, 0, 12059]}
+            files[name] = [json.dumps(line)]
+        assert self._count(tmp_path, files)["claude-fable-5-2"] == [176236, 0, 0, 0, 12059]
 
-    def test_a_record_without_a_request_id_never_joins_two_requests(self):
-        rows = [[key, "2026-12-28", "claude-opus-5-6", [n, 0, 0, 0, n]]
-                for n, key in enumerate(("m1", "m1:r1", "m1:r2", "m2:r3", "m2", "m3", "uuid", "a.jsonl:7"), 1)]
-        for order in (rows, rows[::-1]):
-            picked = extract.dedupe_claude_rows({"a": {"rows": order}}, lambda p: "human")
-            assert {key: row[3][0] for key, row in picked.items()} == {
-                "m1": 1, "m1:r1": 2, "m1:r2": 3, "m2:r3": 5, "m3": 6, "uuid": 7, "a.jsonl:7": 8}
+    @pytest.mark.parametrize("mid", [None, 7, ["x"], {"x": 1}])
+    def test_an_odd_message_id_never_stops_the_count(self, tmp_path, mid):
+        line = json.loads(self._line([self.MAIN, self.ADVISOR], mid=mid))
+        del line["requestId"]
+        line["uuid"] = "u"
+        assert self._count(tmp_path, {"a.jsonl": [json.dumps(line)], "copy.jsonl": [json.dumps(line)]}) == {
+            "claude-opus-5-6": [4, 10, 0, 900, 26], "claude-fable-5-2": [176236, 0, 0, 0, 12059]}
 
     def test_an_advisor_has_its_own_speed(self, tmp_path):
         fast = {**self.ADVISOR, "speed": "fast"}
