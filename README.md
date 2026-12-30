@@ -43,9 +43,13 @@ content, no file paths, no project names.
   counts, with one exception under
   [known gaps](#known-gaps-in-the-codex-counts).
 - **Codex counter resets.** An all-zero total starts a new count, and the
-  counts are added up. Input, cached input and output are held back
-  separately. If one goes down in any other way, it adds nothing until it
-  catches up, while the others still count, and the file is reported.
+  counts are added up. A total can also start again without such a line, or go
+  on from an earlier value, for example when two programs have one thread open.
+  Then a request counts with its own size if its total minus that size is a
+  value that the file has shown before, or zero after a fall. It must not stand
+  in the file twice or in the parent's file. If a jump of the total has counted
+  part of it already, only the rest counts. If a total goes down in any other
+  way, it adds nothing until it catches up, and the file is reported.
   Rate-limit-only updates are ignored.
 - **What the scanner finds uncertain is published and reported.** It doesn't
   notice every case: see [known gaps](#known-gaps-in-the-codex-counts).
@@ -107,8 +111,9 @@ content, no file paths, no project names.
 - **Durability.** A local scan cache (keyed by size, mtime, and accounting-
   algorithm version) retains per-file results after Claude Code rotates
   transcripts (~30 days) or codex archives sessions. A file that is gone
-  keeps the result of the version that last read it, so Codex files that
-  disappeared before the rules above can still hold history counted twice.
+  keeps the result of the version that last read it. For Codex scans before
+  version 5, [settled history](#settled-codex-history) can replace those
+  results.
   For days whose transcripts rotated before the cache existed,
   `claude_history_seed.json` carries the Logpile ledger's deduplicated daily
   totals; per day, whichever source knows more tokens wins wholesale.
@@ -118,10 +123,11 @@ content, no file paths, no project names.
   `codex_index.json`, by hand. `accounting.codex.estimatedTokens` says how many
   tokens that is.
   - The number of tokens is Codex's own. Where a session file still exists, the
-    two agree within 1% overall. Helpers of Codex 0.159 can't be compared that
-    way, because their files are gone. That their totals leave out the parent's is
-    inferred: many have fewer tokens than the parent had by then, as estimated
-    from the time. Threads that a person forked weren't checked.
+    two agree within 1% overall. A helper's total starts at zero: Codex drops the
+    parent's counters when the parent's history is paged (0.153 to 0.159 in
+    `agent/control/spawn.rs`), and all parents of these helpers have paged
+    histories. The 1,380 helpers whose counters September's cache still has all
+    started at zero. Threads that a person forked weren't checked.
   - Three things are estimates. The shares of input, repeated input and output
     come from the runs of the same model that still have their counters, or of
     the same tier (all `sol` models, for example) if there are fewer than 1,000.
@@ -129,7 +135,8 @@ content, no file paths, no project names.
     can't be told apart, so all have the ordinary rate.
   - These threads count from the index only. A session file with the id of one, in
     its name or in its first line, doesn't count, even if it names another thread
-    as well. `accounting.codex.returnedFiles` says how many such sessions the scan
+    as well. Only a thread of the settled history (below) can begin with the
+    first line of one and count. `accounting.codex.returnedFiles` says how many such sessions the scan
     has seen. If Codex goes on with such a thread, its number in the index grows, and
     the next run of `codex_index.py` takes that over.
 - **Antigravity.** Google's agent app and command line keep one SQLite file per
@@ -157,8 +164,9 @@ content, no file paths, no project names.
     `.git`, `plugins`, `skills`, `logs` and `tmp`. It doesn't look for more
     session folders inside one it has found, but it reads every session file
     in there.
-  - For Codex and Claude Code, only `.jsonl` files are read. Codex can be set to compress old sessions
-    to `.jsonl.zst`; those keep their last cached result, if there is one.
+  - For Codex and Claude Code, the refresh reads only `.jsonl` files. A
+    compressed Codex session (`.jsonl.zst`) contributes through the cache or
+    settled history.
 - **Human or automated** comes from [Logpile](https://logpile.ai)'s
   classification of where each session started. Sessions that Logpile doesn't
   know, which can include those in the lane homes, are classed by their own
@@ -169,6 +177,62 @@ content, no file paths, no project names.
   - Claude Code: a subagent takes its parent session's class and is automated
     if that is unknown too. Any other session is human.
   - Antigravity: by its folder, see above.
+
+### Settled Codex history
+
+Older scanners counted some of the history a fork or child copied from its
+parent. When `codex_history.json` is present it replaces all Codex cache rows
+from scanners before version 5. Without it the refresh uses the cache as
+before. Prompt counts are independent of this correction.
+
+The file holds token totals by UTC day, model, human or automated use, and
+whether the individual request exceeded 272,000 input tokens. Each refresh
+prices those totals with the current price table for that day. The stamp
+records the date, code revision, September cache checksum, session counts,
+monthly tokens by source and uncertain tokens counted or left out.
+
+The one-time calculation reads permitted archives first. Where an archive
+is missing, closed or unreadable, it uses saved counters from September
+2026, including sessions that only that snapshot remembers. It compares
+children with their parents across all sources, including version 5. A
+whole-second timestamp in September can make a copied turn look new, so
+matching parent counters take precedence until a clearly later turn.
+
+Some sessions have neither source. Empty ones contribute nothing. For the
+rest, the old daily amounts stay and may still include copies. If a session
+grew or changed later, we also keep old amounts for days after its last
+September counter. Those daily figures lack request sizes and use ordinary
+rates. A day that straddles the cutoff can lose later requests. The live
+refresh cannot consult an old parent's individual counters, so it can still
+misjudge a copy in a newer file.
+
+To prepare the file, run `python3 settle_codex_history.py CACHE SEPTEMBER OUT`
+once with the two scan caches and a separate output directory. The tool
+uses the cache's saved origins, the machine's access rules and the `zstd`
+command. Check `report.json` for archive failures, disagreements, and the
+monthly difference between live usage with and without the old parents.
+Keep the per-session audit in `sessions.json` private, and `archives.jsonl` too:
+it holds what was read of each archive, so that a run after an interruption
+goes on from there. An archive counts only if it is the file that was seen before:
+of the size that the scan cache knows and, unless September saw that size too,
+beginning with every counter that September saw. Codex can shorten a file and stamp its lines anew when it
+converts it. If there is such an archive, the tool writes its report but no
+`codex_history.json`.
+
+Install the private `settled.json` beside the scan cache before publishing
+only `codex_history.json` beside `extract.py`. The refresh stops if either
+required file cannot be read or if the two were not made together.
+
+Codex's index also has 2,082 of the threads that September's cache saw. They
+count from the settled history, which knows their requests. What 22 of them did
+after September's cache was saved, 51 million tokens, isn't counted.
+
+When a session returns, only increases beyond its saved total count. Where only
+daily amounts survived, that total is an estimate. A total that
+starts again makes the cutoff ambiguous, so such a returning session is left out and reported as
+unresolved, unless nothing of it was counted before. When Codex reverts a thread,
+it goes on in a second file. Each file has its own total, and one that wasn't
+settled counts from its own start.
 
 ### Known gaps in the Codex counts
 
@@ -277,6 +341,8 @@ uv run --no-project --with pytest --with hypothesis python -m pytest -q
   resets, and files that are missing, cut short, damaged, duplicated or
   converted, in the file formats Codex has used, and random mixtures of them.
   Every session must count exactly its own requests or report a doubt.
+- `tests/test_codex_history.py` covers one-time settlement, publication
+  checks, pricing and returning sessions using synthetic data.
 - `tests/test_codex_inheritance.py`: matching a parent's counters, the scan
   cache, and what is reported as unresolved.
 - `tests/test_codex_pricing.py`: every OpenAI rate, its dates, and long

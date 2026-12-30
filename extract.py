@@ -82,7 +82,7 @@ import sqlite3
 import time
 import traceback
 from collections import defaultdict
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import date, datetime, timezone
 from functools import cmp_to_key, lru_cache
 from multiprocessing.connection import wait
@@ -96,6 +96,7 @@ TRACKER_DIR = Path(__file__).resolve().parent
 CACHE_DB = TRACKER_DIR / "scan-cache.sqlite"
 LOGPILE_DB = HOME / "logpile" / "logpile.db"
 SEED_PATH = TRACKER_DIR / "claude_history_seed.json"
+CODEX_HISTORY = TRACKER_DIR / "codex_history.json"
 CODEX_INDEX = TRACKER_DIR / "codex_index.json"
 
 CODEX_ROOTS = [
@@ -152,6 +153,7 @@ N_FIELDS = 5
 # that the backup lacks. Rows from version 2 hold daily totals only, so their
 # long requests can't be priced, and they give way only to a file of the same
 # name.
+CODEX_HISTORY_VERSION = 5  # the fixed boundary between settled and live cache rows
 CODEX_SCAN_ALGO = 5  # v3: counters kept, requests priced; v5: whose counter each one is
 CLAUDE_SCAN_ALGO = 2  # v2: fast-mode requests scanned as "<model>-fast"
 
@@ -603,7 +605,7 @@ def _line_number(line):
         return None
 
 
-def scan_codex_file(path: str):
+def scan_codex_file(path: str, lines=None):
     """Scan metadata and token counters, retaining no prompts or messages.
 
     ``token_stream`` holds [timestamp, model, cumulative components, last
@@ -621,7 +623,7 @@ def scan_codex_file(path: str):
     events = []
     before = line = ""
     try:
-        with open(path, "r", errors="replace") as f:
+        with (nullcontext(lines) if lines is not None else open(path, "r", errors="replace")) as f:
             for i, text in enumerate(f):
                 before, line = line, text
                 if not any(marker in line for marker in (
@@ -766,6 +768,12 @@ def scan_codex_file(path: str):
     })
 
 
+def _starts_again(stream):
+    """Whether the counter goes back anywhere, with a zero line or without one. One total then can't say how far a file was counted."""
+    return any(e[4] for e in stream) or any(
+        t < b for one, after in zip(stream, stream[1:]) for b, t in zip(one[2], after[2]))
+
+
 def _codex_totals(result):
     """{cumulative total: positions of the counters that show it} in one file."""
     if "_totals" not in result:
@@ -850,7 +858,8 @@ def _codex_parent_run(stream, parents, meta):
     return best
 
 
-def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_there=True):
+def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_there=True,
+                            audit=None):
     """Derive native requests from immutable, content-free per-file counters.
 
     Parent reconciliation deliberately happens after cache loading. A new
@@ -864,6 +873,16 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
     meta = result.get("meta", {})
     continues = meta.get("continues")
     created = _epoch_second(meta.get("created_at"))
+    # The history file already paid for the prefix, even if a conversion
+    # changed every timestamp or omitted the exact last settled counter.
+    floor = result.get("_settled")
+    returned_reset = "_settled" in result and _is_counted(floor) and (floor is None or _starts_again(stream))
+    if returned_reset or not any(floor or ()):
+        floor = None  # nothing was billed yet, so the counter can still begin with its parent's
+    if floor:
+        first = next((i for i, e in enumerate(stream)
+                      if any(t > b for t, b in zip(e[2], floor))), len(stream))
+        repeated = max(repeated, first)
     places = [event[5] for event in stream]
     own_from = places.index(OWN) if OWN in places else len(places)
     copied = places.count(COPIED) if continues else 0
@@ -896,14 +915,22 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
     left_out = own_from if (
         not settled and not parent_known and meta.get("begins_with_copy")) else 0
 
-    baseline = [0, 0, 0]
-    known_baseline = not continues  # a thread that continues nothing starts at zero
+    baseline = floor or [0, 0, 0]
+    known_baseline = bool(floor) or not continues  # a thread that continues nothing starts at zero
     daily = defaultdict(lambda: defaultdict(lambda: [0] * N_FIELDS))
     native = []
     reasons = set()
     unresolved = 0
     removed_baseline = 0
+    # Counters and requests so far, and the stretches billed without a request that
+    # explains them: a request that comes late counts without its part in those.
+    earlier, requests, jumps = set(), set(), []
     for i, (ts, model, total, last, reset, place, _number) in enumerate(stream):
+        fell = i and any(t < b for t, b in zip(total, stream[i - 1][2]))
+        request = tuple(total), tuple(last or ())
+        again = request in requests
+        earlier.add(request[0])
+        requests.add(request)
         if reset:
             # A reset proves the next epoch starts at zero. Its first observed
             # total can contain several requests; subtracting total-last would
@@ -912,7 +939,23 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
             known_baseline = True
             continue
         delta = [max(0, t - b) for t, b in zip(total, baseline)]
-        tokens = sum(_codex_vector(delta))
+        # The counter can start again without saying so, or go on from an earlier
+        # value: two programs that have one thread open do that. The request's own
+        # size then says what is new, below the highest counter as well.
+        went_on = False
+        if last and any(last) and delta != last and known_baseline and not again and i >= max(inherited, left_out):
+            start = tuple(t - l for t, l in zip(total, last))
+            own = [max(0, n - sum(max(0, min(high[k], total[k]) - max(low[k], start[k])) for low, high in jumps))
+                   for k, n in enumerate(last)]
+            own[1] = min(own[:2])   # of the input, so never more than that
+            went_on = any(own) and (start in earlier or fell and not any(start)) and not any(
+                _same_counter(stream[i], parent["token_stream"][j])
+                for parent in parents for j in _codex_totals(parent).get(tuple(total), []))
+            if went_on:
+                delta = own
+        observed = _codex_vector(delta)
+        tokens = sum(observed)
+        billed = None
         doubts = set()
         if tokens and i >= repeated and parent_known and not meta.get("history_base"):
             # Copied counters are in the parent's history and own ones are not.
@@ -974,24 +1017,44 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
                 # context-tier evidence; report the mismatch instead of failing.
                 if last is None:
                     doubts.add("missing_request_usage")
-                elif delta != last:
+                elif delta != last and not went_on:
                     doubts.add("delta_last_mismatch")
+                if delta != last and not went_on:
+                    jumps.append((baseline, [t - n for t, n in zip(total, last or [0, 0, 0])]))
                 if _epoch_second(ts) is None:
                     doubts.add("invalid_event_timestamp")
-                vector = _codex_vector(delta)
+                billed = vector = _codex_vector(delta)
                 native.append([ts, model, vector, last[0] if last is not None else None])
                 bucket = daily[_utc_day(ts)][model]
                 for j, value in enumerate(vector):
                     bucket[j] += value
-        if i >= inherited and any(t < b for t, b in zip(total, baseline)):
-            # Not an explicit reset, so it clamps. If the counter did start
-            # again, what it adds until it catches up is missing.
+        backwards = i >= inherited and not went_on and any(t < b for t, b in zip(total, baseline))
+        if backwards:
+            # Nothing shows where this lower counter comes from, so it clamps.
+            # What it adds until it catches up can be missing.
             reasons.add("counter_went_back")
             unresolved += 0 if doubts else tokens or sum(_codex_vector(last or [0, 0, 0]))
         if doubts and tokens:
             unresolved += tokens
             reasons |= doubts
+        if audit and (doubts or backwards):
+            # A doubtful initial counter can include both a billed request
+            # and an unverified baseline. Price the two parts separately.
+            size = last[0] if last is not None else None
+            if billed:
+                audit(result, "counted", ts, model, billed, size)
+                observed = [a - b for a, b in zip(observed, billed)]
+            if backwards and not tokens and last:
+                observed = _codex_vector(last)
+            if sum(observed):
+                audit(result, "left_out", ts, model, observed, size)
         baseline = [max(a, b) for a, b in zip(baseline, total)]
+    if returned_reset:
+        # A single last total cannot locate a counter across reset epochs.
+        unresolved = sum(sum(v) for _, _, v, _ in native)
+        reasons.add("settled_counter_reset")
+        daily.clear()
+        native.clear()
     if meta.get("unreadable"):
         reasons.add("unreadable_counter")
     return {
@@ -1393,7 +1456,7 @@ def _with_earlier_files(files, by_file):
     return list(found.values()), all_there
 
 
-def reconcile_codex_results(results):
+def reconcile_codex_results(results, *, audit=None):
     """Reconcile every child against all available parent streams at once.
 
     {label: (path, result)}, one entry per file that counts. The label is the
@@ -1417,7 +1480,7 @@ def reconcile_codex_results(results):
                  for parent in by_id.get(parent_id, []) if parent is not result], by_file)
             base_totals = () if not meta.get("history_base") or meta.get("starts_at_zero") else (
                 _codex_base_totals(meta, by_file))
-            result = _reconcile_codex_result(result, parents, base_totals, repeated, all_there)
+            result = _reconcile_codex_result(result, parents, base_totals, repeated, all_there, audit)
         reconciled[label] = (path, result)
     # Indexes are only a runtime acceleration and never enter cache/output.
     for _path, result, _repeated in files.values():
@@ -1598,8 +1661,10 @@ class DailyUsage(defaultdict):
                            "claude": {"closedFiles": 0}}
 
 
-def _load_codex_index():
+def _load_codex_index(settled=()):
     """{thread: its rows} of the runs that codex_index.py counted: [day, model, group, vector].
+
+    Threads in ``settled`` are left out: the settled history has their requests.
 
     The public file holds their sum, the private one names the threads. One
     without the other, or two that don't match, stop the build.
@@ -1620,13 +1685,23 @@ def _load_codex_index():
             total[day, model, group] = [a + b for a, b in zip(total[day, model, group], vector)]
     if sorted([*key, vector] for key, vector in total.items()) != sorted(index["rows"]):
         raise ValueError("codex_index.json is not the sum of its threads")
-    return threads
+    return {thread: rows for thread, rows in threads.items() if thread not in settled}
+
+
+def _is_counted(total):
+    """Whether the settled history has any use of a file. After a reset its total isn't known (None)."""
+    return total is None or any(total)
 
 
 def _is_indexed(path, result, indexed):
-    """Whether a session file belongs to a thread that the index counts, by any id in its name or by its first line."""
-    named = {found.group() for found in _UUID.finditer(Path(path).stem)}
-    return bool({*named, (result.get("meta") or {}).get("session_id")} & indexed.keys())
+    """Whether a session file belongs to a thread that the index counts, by any id in its name or by its first line.
+
+    A settled thread's file can begin with the first line of its parent, so there only the name counts.
+    """
+    ids = {found.group() for found in _UUID.finditer(Path(path).stem)}
+    if not ("_settled" in result and _is_counted(result["_settled"])):
+        ids.add((result.get("meta") or {}).get("session_id"))
+    return bool(ids & indexed.keys())
 
 
 def aggregate_codex(results, daily, origin_map, indexed=None):
@@ -1684,6 +1759,71 @@ def aggregate_codex(results, daily, origin_map, indexed=None):
     return reconciled
 
 
+def _codex_thread(stem, meta):
+    """A file's thread id. Without its first line, a fork's metadata is its parent's, so its name decides."""
+    named, thread = _UUID.search(stem), meta.get("session_id")
+    if thread and (meta.get("identified", True) or not named):
+        return thread
+    return named.group() if named else stem
+
+
+def _add_codex_history(results, daily):
+    """Add the public vectors and mark any returning files before reconciliation.
+
+    Returns the results that still count from the cache, and the threads that the history counts.
+    """
+    try:
+        history = json.loads(CODEX_HISTORY.read_text())
+    except FileNotFoundError:
+        return results, set()
+    stamp = history["stamp"]
+    private = CACHE_DB.with_name("settled.json").read_bytes()
+    if hashlib.sha256(private).hexdigest() != stamp["settled_sha256"]:
+        raise ValueError("settled.json was not made with this Codex history")
+    settled = json.loads(private)
+    accounting = daily.accounting["codex"]
+    accounting["unresolvedFiles"] += stamp["unresolved_files"]
+    accounting["unresolvedTokens"] += sum(stamp["unresolved"].values())
+    accounting["legacyCacheOnlyTokens"] += stamp["legacy"]
+    tokens = 0
+    for day, model, group, long, vector in history["rows"]:
+        if (len(vector) != N_FIELDS or not isinstance(long, bool) or date.fromisoformat(day).isoformat() != day
+                or not isinstance(model, str) or group not in ("human", "automated")
+                or any(type(n) is not int or n < 0 for n in vector)):
+            raise ValueError("invalid Codex history row")
+        tokens += sum(vector)
+        bucket = daily[day][group]["codex"][model]
+        for i, n in enumerate(vector):
+            bucket[i] += n
+        size = LONG_CONTEXT_INPUT_THRESHOLD + 1 if long else None
+        daily.codex_costs[day][group][model] += cost_usd(model, vector, day, size)
+    if tokens != sum(sum(months.values()) for months in stamp["tokens"].values()):
+        raise ValueError("incomplete Codex history")
+    threads = {key.split("_")[0] for key in settled}
+    counted = {key.split("_")[0] for key, total in settled.items() if _is_counted(total)}
+    live = {}
+    for path, result in results.items():
+        if result["_cache"]["algo"] >= CODEX_HISTORY_VERSION:
+            meta = result.get("meta", {})
+            thread = _codex_thread(Path(path).stem, meta)
+            key = _settled_key(Path(path).stem, thread, meta)
+            if thread in threads and (key is None or key in settled):
+                result = dict(result, _settled=settled.get(key))
+            live[path] = result
+    return live, counted
+
+
+def _settled_key(stem, thread, meta):
+    """What settled.json calls a file: its thread, or <thread>_<file id> after a revert, which begins a file of its own.
+
+    None for a file after a revert whose name isn't the one that Codex gave it. It could be a settled one or a new one.
+    """
+    file = _codex_file_id(stem, {**meta, "session_id": thread})
+    if file == thread:
+        return thread
+    return f"{thread}_{file}" if file and _UUID.fullmatch(file) else None
+
+
 def session_files():
     """{client: paths} of every session file that holds usage."""
     return {"codex": _list_files(CODEX_ROOTS), "claude": _list_files([CLAUDE_ROOT]),
@@ -1706,7 +1846,8 @@ def _extract_daily(files, may_open, workers):
         con, "codex", files["codex"], scan_codex_file, workers,
         algo=CODEX_SCAN_ALGO, may_open=may_open, closed=closed["codex"],
     )
-    aggregate_codex(codex_results, daily, origin_map, _load_codex_index())
+    codex_results, settled = _add_codex_history(codex_results, daily)
+    aggregate_codex(codex_results, daily, origin_map, _load_codex_index(settled))
     claude_results = _scan_with_cache(
         con, "claudecode", files["claude"], scan_claude_file, workers,
         algo=CLAUDE_SCAN_ALGO, may_open=may_open, closed=closed["claude"],

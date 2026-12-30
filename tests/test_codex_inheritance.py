@@ -68,6 +68,57 @@ def total_daily(daily):
                 for models in clients.values() for v in models.values()) for i in range(5)]
 
 
+def lines_of(*pairs):
+    """Counter lines from (total, last) with one number each: that many input tokens, a second apart."""
+    return [token([total, 0, 0], None if last is None else [last, 0, 0], f"2026-07-02T01:{i // 60:02d}:{i % 60:02d}Z") for i, (total, last) in enumerate(pairs, 1)]
+
+
+@pytest.mark.parametrize("pairs,expected,reported", [
+    # The counter starts again without a zero line, stays below its peak, then passes it.
+    ([(100, 100), (900, 800), (50, 50), (90, 40), (990, 900)], 1890, False),
+    # It goes on from an earlier value.
+    ([(100, 100), (900, 800), (150, 50), (180, 30)], 980, False),
+    # Two programs have the thread open and write in turns.
+    ([(100, 100), (130, 30), (140, 40), (170, 40), (160, 20), (200, 30)], 260, False),
+    # Lines repeated in the file.
+    ([(100, 100), (900, 800), (100, 100), (900, 800), (950, 50)], 950, True),
+    # Lines out of order: the jump to 300 has counted the request that comes after it.
+    ([(100, 100), (300, 100), (200, 100), (400, 100)], 400, True),
+    # The same if the jump's own line doesn't give its request's size.
+    ([(100, 100), (300, None), (200, 100), (400, 100)], 400, True),
+    # The request that comes late reaches past the jump's unexplained part (200 to 250): only that part has counted.
+    ([(100, 100), (200, 100), (300, 50), (250, 150)], 400, False),
+    # Another starts in that part (200 to 300) and ends past it.
+    ([(100, 100), (200, 100), (400, 100), (350, 150)], 450, False),
+    # A lower counter that nothing explains.
+    ([(100, 100), (900, 800), (500, 7), (950, 50)], 950, True),
+    # The same after a zero line: an old counter that goes on isn't a new count.
+    ([(100, 100), (900, 800), (0, 0), (50, 50), (960, 60)], 1010, False)])
+def test_a_counter_that_goes_back_counts_what_is_new(tmp_path, pairs, expected, reported):
+    result = scan(tmp_path / "a.jsonl", [metadata("a"), context(), *lines_of(*pairs)])
+    counted = extract.reconcile_codex_results({"a.jsonl": result})["a"][1]
+    assert sum(summed(counted)) == expected
+    assert ("counter_went_back" in counted["accounting"]["unresolvedReasons"]) == reported
+
+
+def test_what_a_jump_leaves_of_a_late_request_never_has_more_cached_than_input(tmp_path):
+    result = scan(tmp_path / "a.jsonl", [metadata("a"), context(), *[token(*pair, f"2026-07-02T01:00:0{i}Z") for i, pair in enumerate([
+        ([100, 0, 1], [100, 0, 1]), ([300, 0, 2], [100, 0, 1]), ([210, 100, 3], [110, 100, 2])])]])
+    counted = extract.reconcile_codex_results({"a.jsonl": result})["a"][1]
+    assert summed(counted) == [300, 0, 0, 10, 4]
+
+
+def test_a_copied_fall_counts_for_the_parent_only(tmp_path):
+    made = lines_of((100, 100), (900, 800), (50, 50), (90, 40))
+    parent = scan(tmp_path / "parent.jsonl", [metadata("parent"), context(), *made])
+    child = scan(tmp_path / "child.jsonl", [
+        metadata("child", "parent", ts="2026-07-03T00:00:00Z"), context(),
+        *[{**line, "timestamp": "2026-07-03T00:00:00Z"} for line in made], task("2026-07-03T01:00:00Z"),
+        token([120, 0, 0], [30, 0, 0], "2026-07-03T01:01:00Z")])
+    results = extract.reconcile_codex_results({"parent.jsonl": parent, "child.jsonl": child})
+    assert [sum(summed(results[name][1])) for name in ("parent", "child")] == [990, 30]
+
+
 @pytest.mark.parametrize("spawn", [False, True])
 @pytest.mark.parametrize("metadata_position", [0, 2, 4])
 def test_parent_reference_anywhere_baselines_first_native_total(tmp_path, spawn, metadata_position):
