@@ -81,11 +81,14 @@ content, no file paths, no project names.
 - **Claude requests deduplicated globally** by `(message.id, requestId)`,
   keeping the **most complete** record (largest token total): subagent
   transcripts stream several usage snapshots per request (the first is a
-  placeholder with `output_tokens≈1`; the last carries the billed totals),
+  placeholder with `output_tokens≈1`; the last normally carries the billed
+  totals, but [some files lack it](https://github.com/anthropics/claude-code/issues/84223),
+  and such a request counts with too little output),
   resumed sessions copy history into new transcript files (usually
   verbatim, occasionally truncated), and the pick must not depend on
   which file sorts last. Where another record of the request shows more of one
-  kind of token, that count is taken from it.
+  kind of token, that count is taken from it. A record without a request id
+  counts with its message's request.
 - **Calls inside a Claude request.** Claude Code can ask a second model, the
   advisor, for advice in the middle of a request. The request's top-level usage
   [leaves the advisor's tokens out](https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool)

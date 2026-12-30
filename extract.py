@@ -56,10 +56,11 @@ Claude accounting
 Assistant events carry per-request ``usage``. One API request can emit
 several records sharing (message.id, requestId): stream snapshots inside
 subagent transcripts (the first is the message_start placeholder with
-output_tokens~1; the last carries the billed totals), verbatim copies
-in resumed-session files, and occasional truncated copies. Dedup is
-therefore global by (message.id, requestId), keeping the most complete
-record (largest token total) — bill-faithful for streams, a no-op for
+output_tokens~1; the last normally carries the billed totals, but some
+transcripts end without it), verbatim copies in resumed-session files,
+and occasional truncated copies. Dedup is therefore global by
+(message.id, requestId), counting the most that a request's records show —
+bill-faithful for streams that have their last record, a no-op for
 verbatim copies, and independent of file order. cache_creation is
 captured, split 5m/1h when the breakdown is present (they bill
 differently).
@@ -1082,7 +1083,7 @@ def _claude_vector(usage):
     top-level split covers just the part before the call, but each part (an
     iteration of type "message") has its own, so the split that covers more
     counts. In the copy of a request that Claude Code makes when it compacts,
-    only the split isn't zero.
+    the total is zero and the split isn't, so there the split is all there is.
     """
     def count(block, name):
         value = block.get(name) if isinstance(block, dict) else None
@@ -1094,8 +1095,8 @@ def _claude_vector(usage):
                 for name in ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")]
 
     cw5, cw1 = max(split([usage]), split(_iterations(usage, "message")), key=sum)
-    if usage.get("cache_creation_input_tokens") is not None:
-        total = count(usage, "cache_creation_input_tokens")
+    total = count(usage, "cache_creation_input_tokens")
+    if total:
         cw1 = min(cw1, total)
         cw5 = total - cw1       # without a split, all of it
     return [count(usage, "input_tokens"), cw5, cw1,
@@ -1156,7 +1157,7 @@ def scan_claude_file(path: str):
                     model = f"{model}-fast"
                 mid = msg.get("id")
                 rid = obj.get("requestId")
-                key = f"{mid}:{rid}" if (mid and rid) else (obj.get("uuid") or f"{os.path.basename(path)}:{i}")
+                key = f"{mid}:{rid}" if (mid and rid) else (mid or obj.get("uuid") or f"{os.path.basename(path)}:{i}")
                 day = (obj.get("timestamp") or "")[:10]
                 rows.append((key, day, model, _claude_vector(usage)))
                 # The records of a message share its id even where one has no request id.
@@ -1633,7 +1634,7 @@ def _snapshot_rank(day, origin, model, v):
     """Total order on one request's records: the most complete one wins.
 
     A request's records are its stream snapshots (the message_start
-    placeholder with output_tokens~1, then the billed final) plus copies
+    placeholder with output_tokens~1, then normally the billed final) plus copies
     in other files — verbatim resume copies, and occasionally truncated
     ones carrying only part of the usage. The billed final dominates the
     others componentwise (true for all but 2 of the 808,763 requests
@@ -1664,7 +1665,8 @@ def dedupe_claude_rows(claude_results, origin_for_path):
 
     {key: (day, origin, model, vector)} for each (message.id, requestId):
     day, origin and model of the most complete record (_snapshot_rank) and
-    the most that its records show (_most_complete). Until 2026-09-28
+    the most that its records show (_most_complete). A record without a
+    request id counts with its message's one request. Until 2026-09-28
     the LAST record in path-then-line order won, which picked a truncated
     resume copy over the billed record whenever the copy's file sorted
     later (July 2026: -$40 at list prices).
@@ -1682,6 +1684,17 @@ def dedupe_claude_rows(claude_results, origin_for_path):
                 vectors[key] = _most_complete(vectors.get(key, cur[3]), v)
             if cur is None or _snapshot_rank(*row) > _snapshot_rank(*cur):
                 picked[key] = row
+    alone = {key for key in picked if ":" not in key}   # the message's id, without a request's
+    requests = defaultdict(list)
+    for key in picked if alone else ():
+        message, found, _ = key.partition(":")
+        if found and message in alone:
+            requests[message].append(key)
+    for message, keys in requests.items():
+        if len(keys) == 1:
+            key, row, cur = keys[0], picked.pop(message), picked[keys[0]]
+            vectors[key] = _most_complete(vectors.get(key, cur[3]), vectors.pop(message, row[3]))
+            picked[key] = max(row, cur, key=lambda r: _snapshot_rank(*r))
     for key, v in vectors.items():
         picked[key] = (*picked[key][:3], v)
     return picked

@@ -396,6 +396,38 @@ class TestClaudeSideCalls:
             assert self._count(tmp_path, {names[0]: [json.dumps(line)], names[1]: [json.dumps(copy)]}) == {
                 "claude-opus-5-6": [4, 10, 0, 900, 26], "claude-fable-5-2": [176236, 0, 0, 0, 12059]}
 
+    def test_a_compactions_copy_alone_counts_what_it_shows(self, tmp_path):
+        copy = json.loads(self._line([self.MAIN, self.ADVISOR]))
+        copy["message"]["usage"].update({
+            "input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+            "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 10}})
+        assert self._count(tmp_path, {"a.jsonl": [json.dumps(copy)]}) == {
+            "claude-opus-5-6": [0, 0, 10, 0, 0], "claude-fable-5-2": [176236, 0, 0, 0, 12059]}
+
+    @pytest.mark.parametrize("gone, left", [("a", "z"), ("z", "a")])
+    def test_a_compactions_copy_corrects_the_split_of_a_deleted_file(self, tmp_path, monkeypatch, gone, left):
+        """Scans before v3 took all cache writes for 5-minute ones when the first part had none."""
+        monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "cache.sqlite")
+        part = {"type": "message", "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 24000}}
+        copy = json.loads(self._line([self.MAIN, self.ADVISOR, part]))
+        copy["message"]["usage"].update(dict.fromkeys(
+            ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"), 0))
+        path = str(tmp_path / f"{left}.jsonl")
+        write_lines(Path(path), [json.dumps(copy)])
+        con = extract._cache_conn()
+        old = json.dumps({"rows": [["m1:r1", "2026-12-28", "claude-opus-5-6", [4, 24000, 0, 0, 1000]]]})
+        con.execute("INSERT INTO files VALUES (?, ?, 'claudecode', 1, 1.0, 1, ?, 2)", (str(tmp_path / f"{gone}.jsonl"), gone, old))
+        con.commit()
+        for _ in range(2):      # and again with the cache reopened, when no file is read
+            results = extract._scan_with_cache(con, "claudecode", [path], scan_claude_file, 1,
+                                               algo=extract.CLAUDE_SCAN_ALGO, may_open={path})
+            picked = extract.dedupe_claude_rows(results, lambda p: "human")
+            assert {key: row[3] for key, row in picked.items()} == {
+                "m1:r1": [4, 0, 24000, 0, 1000], "m1#0": [176236, 0, 0, 0, 12059]}
+            con.close()
+            con = extract._cache_conn()
+        con.close()
+
     @pytest.mark.parametrize("splits, expected", [
         ([(0, 1508), (0, 903)], [0, 2411]),         # as Claude Code writes it: the top level has only the first
         ([(0, 1508), (903, 0)], [903, 1508]),
@@ -417,9 +449,9 @@ class TestClaudeSideCalls:
         assert counted["claude-opus-5-6"] == [4, *expected, 553892, 431]
         assert counted["claude-fable-5-2"] == [176236, 0, 0, 0, 12059]
 
-    @pytest.mark.parametrize("total, expected", [(0, [0, 0]), (None, [3, 7]), (10, [3, 7]), (6, [0, 6]), (12, [5, 7])])
+    @pytest.mark.parametrize("total, expected", [(0, [3, 7]), (None, [3, 7]), (10, [3, 7]), (6, [0, 6]), (12, [5, 7])])
     def test_the_total_of_the_cache_writes_counts(self, total, expected):
-        """Zero in the copy that a compaction makes; without a total, the split is all there is."""
+        """Without one, or with the zero in a compaction's copy, the split is all there is."""
         usage = {"cache_creation": {"ephemeral_5m_input_tokens": 3, "ephemeral_1h_input_tokens": 7}}
         if total is not None:
             usage["cache_creation_input_tokens"] = total
@@ -439,15 +471,26 @@ class TestClaudeSideCalls:
             "claude-opus-5-6-fast"}
 
     @pytest.mark.parametrize("without", [{"a.jsonl", "b.jsonl"}, {"a.jsonl"}, {"b.jsonl"}])
-    def test_records_without_a_request_id_share_the_message(self, tmp_path, without):
+    @pytest.mark.parametrize("one_file", [False, True])
+    @pytest.mark.parametrize("outputs", [(26, 26), (1, 26), (26, 1)])
+    def test_records_without_a_request_id_share_the_message(self, tmp_path, without, one_file, outputs):
         files = {}
-        for name in ("a.jsonl", "b.jsonl"):
-            line = json.loads(self._line([self.MAIN, self.ADVISOR]))
+        for name, out in zip(("a.jsonl", "b.jsonl"), outputs):
+            line = json.loads(self._line([self.MAIN, self.ADVISOR], out=out))
             line["uuid"] = name
             if name in without:
                 del line["requestId"]
-            files[name] = [json.dumps(line)]
-        assert self._count(tmp_path, files)["claude-fable-5-2"] == [176236, 0, 0, 0, 12059]
+            files.setdefault("a.jsonl" if one_file else name, []).append(json.dumps(line))
+        assert self._count(tmp_path, files) == {
+            "claude-opus-5-6": [4, 10, 0, 900, 26], "claude-fable-5-2": [176236, 0, 0, 0, 12059]}
+
+    def test_a_record_without_a_request_id_never_joins_two_requests(self):
+        rows = [[key, "2026-12-28", "claude-opus-5-6", [n, 0, 0, 0, n]]
+                for n, key in enumerate(("m1", "m1:r1", "m1:r2", "m2:r3", "m2", "m3", "uuid", "a.jsonl:7"), 1)]
+        for order in (rows, rows[::-1]):
+            picked = extract.dedupe_claude_rows({"a": {"rows": order}}, lambda p: "human")
+            assert {key: row[3][0] for key, row in picked.items()} == {
+                "m1": 1, "m1:r1": 2, "m1:r2": 3, "m2:r3": 5, "m3": 6, "uuid": 7, "a.jsonl:7": 8}
 
     def test_an_advisor_has_its_own_speed(self, tmp_path):
         fast = {**self.ADVISOR, "speed": "fast"}
@@ -512,7 +555,7 @@ class TestClaudeDedup:
     def test_stream_snapshots_last_wins(self, tmp_path):
         # Subagent transcripts emit several records per API request: the
         # first is the message_start placeholder (output_tokens ~1), the
-        # last carries the billed totals. Last occurrence must win.
+        # last normally carries the billed totals, and it must win.
         f = tmp_path / "agent-a1.jsonl"
         write_lines(f, [
             _claude_line("2026-07-02T10:00:00.000Z", "claude-fable-5",
