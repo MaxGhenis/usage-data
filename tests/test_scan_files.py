@@ -129,3 +129,26 @@ def test_a_stopped_scan_goes_on_where_it_was(tmp_path, monkeypatch):
     results = extract._scan_with_cache(con, "claudecode", paths, extract.scan_claude_file, 2, may_open=set(paths))
     assert set(results) == set(paths)
     con.close()
+
+
+def cannot_read(path):
+    return None
+
+
+def test_a_file_that_cannot_be_read_keeps_its_last_result(tmp_path, monkeypatch):
+    monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "cache.sqlite")
+    known, new = str(tmp_path / "known.jsonl"), str(tmp_path / "new.jsonl")
+    for path in (known, new):
+        open(path, "w").close()
+    con = extract._cache_conn()
+
+    def scan_all(scan_fn, algo):
+        return extract._scan_with_cache(con, "claudecode", [known, new], scan_fn, 1, algo=algo, may_open={known, new})
+
+    con.execute("INSERT INTO files VALUES (?, 'known', 'claudecode', 1, 1.0, 1, ?, 2)", (known, '{"rows": [7]}'))
+    assert scan_all(cannot_read, 3) == {known: {"rows": [7], "_cache": {"algo": 2, "present": False}}}
+    assert con.execute("SELECT path, size, present, result, algo FROM files").fetchall() == [
+        (known, 1, 0, '{"rows": [7]}', 2)]
+    results = scan_all(extract.scan_claude_file, 3)      # the next refresh tries again
+    assert results == {path: {"rows": [], "_cache": {"algo": 3, "present": True}} for path in (known, new)}
+    con.close()

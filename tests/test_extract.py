@@ -401,13 +401,15 @@ class TestClaudeSideCalls:
         ([(0, 1508), (903, 0)], [903, 1508]),
         ([(0, 1508), None], [903, 1508]),           # a part without one: the rest of the total at 5 minutes
         ([(0, 1508), (0, 9000)], [0, 2411]),        # never more than the total
-        ([(0, 0), (0, 0)], [2411, 0]),
+        ([(0, 0), (0, 0)], [903, 1508]),            # parts that show less than the top level
+        ([(), ()], [903, 1508]),
+        ([("?", None), (None, "?")], [903, 1508]),
     ])
     def test_cache_writes_after_an_advisors_call_count(self, tmp_path, splits, expected):
         line = json.loads(_claude_line("2026-12-28T10:00:00.000Z", "claude-opus-5-6", "m1", "r1", 4, 2411, 553892, 431))
         parts = [{"type": "message", "input_tokens": 2, "output_tokens": 1} for _ in splits]
         for part, split in zip(parts, splits):
-            if split:
+            if split is not None:
                 part["cache_creation"] = dict(zip(("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"), split))
         line["message"]["usage"].update(cache_creation={"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 1508},
                                         iterations=[parts[0], self.ADVISOR, parts[1]])
@@ -424,7 +426,7 @@ class TestClaudeSideCalls:
         assert extract._claude_vector(usage) == [0, *expected, 0, 0]
 
     def test_two_requests_count_their_calls_separately(self, tmp_path):
-        lines = [self._line([self.MAIN, self.ADVISOR], rid=r) for r in ("r1", "r2")]
+        lines = [self._line([self.MAIN, self.ADVISOR], mid=m, rid=r) for m, r in (("m1", "r1"), ("m2", "r2"))]
         assert self._count(tmp_path, {"a.jsonl": lines})["claude-fable-5-2"] == [2 * 176236, 0, 0, 0, 2 * 12059]
 
     def test_a_compaction_counts_under_the_requests_model(self, tmp_path):
@@ -432,6 +434,20 @@ class TestClaudeSideCalls:
             "claude-opus-5-6": [180004, 10, 50, 907, 3526]}
         assert set(self._count(tmp_path, {"b.jsonl": [self._line([self.COMPACTION], speed="fast")]})) == {
             "claude-opus-5-6-fast"}
+        named = {**self.COMPACTION, "model": "claude-opus-5-6"}
+        assert set(self._count(tmp_path, {"c.jsonl": [self._line([named], speed="fast")]})) == {
+            "claude-opus-5-6-fast"}
+
+    @pytest.mark.parametrize("without", [{"a.jsonl", "b.jsonl"}, {"a.jsonl"}, {"b.jsonl"}])
+    def test_records_without_a_request_id_share_the_message(self, tmp_path, without):
+        files = {}
+        for name in ("a.jsonl", "b.jsonl"):
+            line = json.loads(self._line([self.MAIN, self.ADVISOR]))
+            line["uuid"] = name
+            if name in without:
+                del line["requestId"]
+            files[name] = [json.dumps(line)]
+        assert self._count(tmp_path, files)["claude-fable-5-2"] == [176236, 0, 0, 0, 12059]
 
     def test_an_advisor_has_its_own_speed(self, tmp_path):
         fast = {**self.ADVISOR, "speed": "fast"}
@@ -445,9 +461,33 @@ class TestClaudeSideCalls:
         assert self._count(tmp_path, {"a.jsonl": [self._line([nameless])]})["(unknown)"] == [176236, 0, 0, 0, 12059]
 
     @pytest.mark.parametrize("iterations", [
-        None, [], "x", [None, 3], [MAIN, MAIN], [MAIN, {**MAIN, "type": "fallback_message", "model": "claude-opus-5-5"}]])
+        None, [], "x", [None, 3], [{"type": []}, {"type": {}}, {}], [MAIN, MAIN], [MAIN, {**MAIN, "type": "fallback_message", "model": "claude-opus-5-5"}]])
     def test_the_rest_is_in_the_top_level_already(self, tmp_path, iterations):
         assert self._count(tmp_path, {"a.jsonl": [self._line(iterations)]}) == {"claude-opus-5-6": [4, 10, 0, 900, 26]}
+
+    @pytest.mark.parametrize("odd", ["?", None, [], {}, 1.5, True, -3])
+    def test_a_counter_that_is_no_number_counts_as_zero(self, tmp_path, odd):
+        advisor = {**self.ADVISOR, "input_tokens": odd, "cache_read_input_tokens": odd, "cache_creation": odd}
+        assert self._count(tmp_path, {"a.jsonl": [self._line([self.MAIN, advisor])]}) == {
+            "claude-opus-5-6": [4, 10, 0, 900, 26], "claude-fable-5-2": [0, 0, 0, 0, 12059]}
+
+    @pytest.mark.parametrize("model", [None, "", [], {}])
+    def test_an_advisor_with_an_odd_model_is_reported_too(self, tmp_path, model):
+        assert self._count(tmp_path, {"a.jsonl": [self._line([{**self.ADVISOR, "model": model}])]}) == {
+            "claude-opus-5-6": [4, 10, 0, 900, 26], "(unknown)": [176236, 0, 0, 0, 12059]}
+
+    @pytest.mark.parametrize("before, now, expected", [
+        ([4, 24000, 0, 0, 1000], [4, 0, 24000, 0, 1000], [4, 0, 24000, 0, 1000]),   # all of them after the call
+        ([4, 0, 15000, 0, 1000], [4, 0, 24000, 0, 1], [4, 0, 24000, 0, 1000]),      # and only a snapshot is left
+        ([4, 0, 15000, 0, 1000], [0, 0, 0, 0, 0], [4, 0, 15000, 0, 1000]),          # or a compaction's copy
+    ])
+    def test_a_deleted_file_of_the_version_before_adds_what_only_it_has(self, before, now, expected):
+        rows = {name: {"rows": [["m1:r1", "2026-12-28", "claude-opus-5-6", v]]}
+                for name, v in (("gone", before), ("left", now))}
+        for names in (("gone", "left"), ("left", "gone")):
+            results = {str(n): rows[name] for n, name in enumerate(names)}
+            assert extract.dedupe_claude_rows(results, lambda p: "human") == {
+                "m1:r1": ("2026-12-28", "human", "claude-opus-5-6", expected)}
 
     def test_a_file_of_the_version_before_is_read_again(self, tmp_path):
         """And one that is gone keeps its earlier result."""

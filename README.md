@@ -84,7 +84,8 @@ content, no file paths, no project names.
   placeholder with `output_tokens≈1`; the last carries the billed totals),
   resumed sessions copy history into new transcript files (usually
   verbatim, occasionally truncated), and the pick must not depend on
-  which file sorts last.
+  which file sorts last. Where another record of the request shows more of one
+  kind of token, that count is taken from it.
 - **Calls inside a Claude request.** Claude Code can ask a second model, the
   advisor, for advice in the middle of a request. The request's top-level usage
   [leaves the advisor's tokens out](https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool)

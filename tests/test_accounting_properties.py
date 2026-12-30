@@ -193,10 +193,17 @@ def test_dedup_invariants_hold_for_arbitrary_records(c):
     for f, d, m, mid, rid, v in c["records"]:
         by_key[f"{mid}:{rid}"].append((d, c["origins"][f], m, v))
 
-    # Exactly one pick per request, and it is one of that request's records.
+    # Exactly one pick per request, with the day, origin and model of one of its records.
     assert sorted(picked) == sorted(by_key)
     for key, recs in by_key.items():
-        assert picked[key] in recs
+        *where, kept = picked[key]
+        assert where in [list(r[:3]) for r in recs]
+        # It holds the most that any record shows, and nothing that none does.
+        vectors = [r[3] for r in recs]
+        for field in (0, 3, 4):
+            assert kept[field] == max(v[field] for v in vectors)
+        assert kept[1:3] in [v[1:3] for v in vectors]
+        assert sum(kept[1:3]) == max(sum(v[1:3]) for v in vectors)
         # When some record dominates all the others, it is the one kept.
         top = [r for r in recs if all(_dominates(r[3], o[3]) for o in recs)]
         if top:
