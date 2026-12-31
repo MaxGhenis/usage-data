@@ -1290,13 +1290,30 @@ def _scan_files(scan_fn, paths, workers, size=16):
             process.join()
 
 
+def _keep_read_rows(res, last):
+    """Add the rows of ``last``, a Claude file's earlier result, whose message is no longer in the file.
+
+    A log only grows, unless something replaces it: when a session sits in two
+    project folders, one copy can be overwritten with the other, and the
+    requests that only this copy had are gone. They were made and billed.
+    """
+    def message(row):
+        return row[0].partition("#")[0].partition(":")[0]
+
+    here = {message(row) for row in res.get("rows", [])}
+    gone = [row for row in last.get("rows", []) if message(row) not in here]
+    if gone:
+        res["rows"] = [*res["rows"], *gone]
+
+
 def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open, closed=None):
     """Return {path: result} for all files, using and refreshing the cache.
 
     A cache row hits only when size, mtime, AND algo version all match, so
     accounting-rule changes rescan every still-present file. Rotated files
     keep serving whatever algo version they were last scanned with (best
-    available — their bytes are gone).
+    available — their bytes are gone). So do the requests that a Claude file
+    has lost since its last scan (_keep_read_rows).
 
     ``may_open`` holds the paths that access.py lets us open. Any other file
     keeps its last result, if there is one, and once it has changed it's
@@ -1340,6 +1357,8 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open
                 if res is None:
                     on_disk.discard(p)      # it can't be read, so its last result stays
                 else:
+                    if client == "claudecode" and p in cached:
+                        _keep_read_rows(res, json.loads(cached[p][2]))
                     results[p] = res
                     con.execute(
                         "INSERT OR REPLACE INTO files "

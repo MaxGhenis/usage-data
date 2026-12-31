@@ -1,5 +1,6 @@
 """The processes that scan the session files."""
 
+import json
 import multiprocessing
 import os
 import signal
@@ -145,10 +146,48 @@ def test_a_file_that_cannot_be_read_keeps_its_last_result(tmp_path, monkeypatch)
     def scan_all(scan_fn, algo):
         return extract._scan_with_cache(con, "claudecode", [known, new], scan_fn, 1, algo=algo, may_open={known, new})
 
-    con.execute("INSERT INTO files VALUES (?, 'known', 'claudecode', 1, 1.0, 1, ?, 2)", (known, '{"rows": [7]}'))
-    assert scan_all(cannot_read, 3) == {known: {"rows": [7], "_cache": {"algo": 2, "present": False}}}
+    row = ["m:r", "2026-12-22", "claude-opus-5-6", [1, 0, 0, 0, 7]]
+    last = json.dumps({"rows": [row]})
+    con.execute("INSERT INTO files VALUES (?, 'known', 'claudecode', 1, 1.0, 1, ?, 2)", (known, last))
+    assert scan_all(cannot_read, 3) == {known: {"rows": [row], "_cache": {"algo": 2, "present": False}}}
     assert con.execute("SELECT path, size, present, result, algo FROM files").fetchall() == [
-        (known, 1, 0, '{"rows": [7]}', 2)]
+        (known, 1, 0, last, 2)]
     results = scan_all(extract.scan_claude_file, 3)      # the next refresh tries again
-    assert results == {path: {"rows": [], "_cache": {"algo": 3, "present": True}} for path in (known, new)}
+    assert results == {path: {"rows": rows, "_cache": {"algo": 3, "present": True}}
+                       for path, rows in ((known, [row]), (new, []))}
+    con.close()
+
+
+def request(message, output, request_id="r", advisor=False):
+    usage = {"input_tokens": 1, "output_tokens": output}
+    if advisor:
+        usage["iterations"] = [{"type": "advisor_message", "model": "claude-fable-5-2", "input_tokens": 5}]
+    return json.dumps({"type": "assistant", "timestamp": "2026-12-22T17:00:00Z", "requestId": request_id,
+                       "message": {"id": message, "model": "claude-opus-5-6", "usage": usage}}) + "\n"
+
+
+@pytest.mark.parametrize("last_algo", [2, 3])
+def test_a_request_once_read_stays_when_its_file_is_overwritten(tmp_path, monkeypatch, last_algo):
+    """December 30, 2026: one copy of a session was overwritten with the other, which lacked 1,839 of its requests."""
+    monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "cache.sqlite")
+    log, con = tmp_path / "a.jsonl", extract._cache_conn()
+
+    def outputs(algo=3):
+        results = extract._scan_with_cache(
+            con, "claudecode", [str(log)], extract.scan_claude_file, 1, algo=algo, may_open={str(log)})
+        picked = extract.dedupe_claude_rows(results, lambda path: "human")
+        assert len(results[str(log)]["rows"]) == len(picked)
+        return {key: row[3][4] for key, row in picked.items()}
+
+    log.write_text(request("both", 1) + request("only here", 20, advisor=True))
+    before = {"both:r": 1, "only here:r": 20, "only here#0": 0}
+    assert outputs(last_algo) == before
+    log.write_text(request("both", 7) + request("new", 300))
+    after = {**before, "both:r": 7, "new:r": 300}
+    assert outputs() == after
+    assert outputs() == after                           # unchanged: from the cache
+    log.write_text(request("both", 7) + request("new", 300) + request("later", 4000))
+    assert outputs() == {**after, "later:r": 4000}      # and after every further scan
+    log.unlink()
+    assert extract._scan_with_cache(con, "claudecode", [], extract.scan_claude_file, 1, algo=3, may_open=set())
     con.close()

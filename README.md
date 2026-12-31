@@ -90,6 +90,9 @@ content, no file paths, no project names.
   kind of token, that count is taken from it. A record without a request id
   counts as a request of its own (2 of 14.6 million records on 2026-12-30, each
   the only one of its message).
+- **A Claude request once read stays.** Session files get deleted, and a
+  session that sits in two project folders can have one copy overwritten with
+  the other. The scan cache keeps the requests that a file no longer has.
 - **Calls inside a Claude request.** Claude Code can ask a second model, the
   advisor, for advice in the middle of a request. The request's top-level usage
   [leaves the advisor's tokens out](https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool)
