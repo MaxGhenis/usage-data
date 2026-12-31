@@ -136,6 +136,8 @@ LANES = HOME / ".subfleet/lanes"
 CODEX_ROOTS += _lane_session_roots(LANES)
 
 CLAUDE_ROOT = HOME / ".claude" / "projects"
+# Claude Cowork, in the desktop app, runs Claude Code with a new home for each session.
+COWORK = HOME / "Library/Application Support/Claude/local-agent-mode-sessions"
 
 # Token vectors are [fresh_input, cache_write_5m, cache_write_1h, cache_read, output]
 N_FIELDS = 5
@@ -1885,9 +1887,15 @@ def _settled_key(stem, thread, meta):
     return f"{thread}_{file}" if file and _UUID.fullmatch(file) else None
 
 
+def _claude_roots():
+    """The folders with Claude Code's session files: its own and those of Cowork's sessions."""
+    homes = (Path(folder) for folder, _, _ in os.walk(COWORK) if os.path.basename(folder) == ".claude")
+    return [CLAUDE_ROOT, *(home / "projects" for home in homes)]
+
+
 def session_files():
     """{client: paths} of every session file that holds usage."""
-    return {"codex": _list_files(CODEX_ROOTS), "claude": _list_files([CLAUDE_ROOT]),
+    return {"codex": _list_files(CODEX_ROOTS), "claude": _list_files(_claude_roots()),
             "antigravity": antigravity.files()}
 
 

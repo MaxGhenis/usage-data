@@ -152,3 +152,26 @@ def test_a_file_that_cannot_be_read_keeps_its_last_result(tmp_path, monkeypatch)
     results = scan_all(extract.scan_claude_file, 3)      # the next refresh tries again
     assert results == {path: {"rows": [], "_cache": {"algo": 3, "present": True}} for path in (known, new)}
     con.close()
+
+
+def test_cowork_sessions_are_claude_code_sessions(tmp_path, monkeypatch):
+    """Each has a Claude home of its own. Other .jsonl files, such as its audit log, aren't session files."""
+    monkeypatch.setattr(extract, "CODEX_ROOTS", [])
+    monkeypatch.setattr(extract, "CLAUDE_ROOT", tmp_path / ".claude/projects")
+    monkeypatch.setattr(extract, "COWORK", tmp_path / "cowork")
+    monkeypatch.setattr(extract.antigravity, "files", lambda: [])
+    ours = [tmp_path / name for name in (
+        ".claude/projects/a/1.jsonl",
+        "cowork/user/org/local_1/.claude/projects/b/2.jsonl",
+        "cowork/user/org/local_1/.claude/projects/b/2/subagents/agent-3.jsonl",
+        "cowork/user/org/agent/local_4/.claude/projects/c/4.jsonl")]
+    others = [tmp_path / name for name in (
+        "cowork/user/org/local_1/audit.jsonl",
+        "cowork/user/org/local_1/outputs/projects/data.jsonl",
+        "cowork/user/org/local_1/.claude/other/5.jsonl")]
+    for path in ours + others:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    assert sorted(extract.session_files()["claude"]) == sorted(map(str, ours))
+    monkeypatch.setattr(extract, "COWORK", tmp_path / "none")
+    assert extract.session_files()["claude"] == [str(ours[0])]

@@ -174,8 +174,12 @@ content, no file paths, no project names.
     `summary` it's part of `other`.
 - **Coverage:** `~/.codex{,-2,-3,-4}/{sessions,archived_sessions}`, the same
   two folders anywhere under `~/.subfleet/lanes/codex-*`, OpenClaw codex
-  homes, `~/.claude/projects` (including `subagents/` transcripts), and
-  Antigravity's two folders above.
+  homes, `~/.claude/projects` (including `subagents/` transcripts), the same
+  folder of each Claude Cowork session, and Antigravity's two folders above.
+  - Cowork, in the Claude desktop app, runs Claude Code. Each session has a
+    `.claude` folder of its own below
+    `~/Library/Application Support/Claude/local-agent-mode-sessions`. Its
+    requests count as Claude Code's. Its prompts aren't counted.
   - The search under the lane homes skips folders named `node_modules`,
     `.git`, `plugins`, `skills`, `logs` and `tmp`. It doesn't look for more
     session folders inside one it has found, but it reads every session file

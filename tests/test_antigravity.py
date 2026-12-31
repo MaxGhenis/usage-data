@@ -400,6 +400,7 @@ def test_a_refresh_asks_about_the_conversations_and_counts_them(place, monkeypat
     path = place.talk("a", step(use("r1", fresh=1)))
     monkeypatch.setattr(extract, "CODEX_ROOTS", [])
     monkeypatch.setattr(extract, "CLAUDE_ROOT", place.app / "none")
+    monkeypatch.setattr(extract, "COWORK", place.app / "none")
     monkeypatch.setattr(extract, "SEED_PATH", place.app / "none")
     monkeypatch.setattr(extract, "read_logpile", lambda query: [])     # without it, each read waits for Logpile
     count = lambda: sum(sum(v) for g in extract.extract_daily(1).values() for c in g.values()
