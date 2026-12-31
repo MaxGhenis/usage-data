@@ -1216,13 +1216,15 @@ def _cache_conn():
 
 
 def _list_files(roots):
+    """Every session file below ``roots``, without links: access.py may know a file by its own path only."""
     out = []
     for root in roots:
-        if root.is_dir():
+        if os.path.isdir(root):     # on Python 3.9, Path.is_dir() raises where it may not look
             for dirpath, _dn, filenames in os.walk(root):
                 for fn in filenames:
-                    if fn.endswith(".jsonl"):
-                        out.append(os.path.join(dirpath, fn))
+                    path = os.path.join(dirpath, fn)
+                    if fn.endswith(".jsonl") and not os.path.islink(path):
+                        out.append(path)
     return out
 
 
@@ -1620,8 +1622,6 @@ def _claude_origin(path, origin_map):
     o = origin_map.get(stem)
     if o:
         return o
-    if LOGINS in Path(path).parents:
-        return "automated"
     # Subagent transcripts inherit the parent session's origin.
     parts = Path(path).parts
     if "subagents" in parts:
@@ -1630,7 +1630,7 @@ def _claude_origin(path, origin_map):
         if o:
             return o
         return "automated"
-    return "human"
+    return "automated" if LOGINS in Path(path).parents else "human"
 
 
 # ─────────────────────────────────────────────────────────
@@ -1892,9 +1892,14 @@ def _settled_key(stem, thread, meta):
 
 
 def _claude_roots():
-    """The folders with Claude Code's session files: ~/.claude/projects and the same one in its other homes."""
-    cowork = (Path(folder) for folder, _, _ in os.walk(COWORK) if os.path.basename(folder) == ".claude")
-    return [CLAUDE_ROOT, *(home / "projects" for home in [*LOGINS.glob("*"), *cowork])]
+    """The folders with Claude Code's session files: ~/.claude/projects and the same one in its other homes.
+
+    One that is reached through a link is left out: access.py may know its files by their own path only.
+    """
+    homes = ((LOGINS, "*/projects"), (COWORK, "*/*/local_*/.claude/projects"),
+             (COWORK, "*/*/agent/local_*/.claude/projects"))
+    return [CLAUDE_ROOT, *(root for base, layout in homes for root in base.glob(layout)
+                           if os.path.realpath(root) == os.path.join(os.path.realpath(base), root.relative_to(base)))]
 
 
 def session_files():

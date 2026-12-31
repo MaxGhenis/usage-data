@@ -180,7 +180,9 @@ content, no file paths, no project names.
     folder of each Claude Cowork session, below
     `~/Library/Application Support/Claude/local-agent-mode-sessions`. Cowork,
     in the desktop app, runs Claude Code, so its requests count as Claude
-    Code's. Prompts typed there aren't counted.
+    Code's. The count of prompts doesn't look in these homes.
+  - Tokens are read from no session file that is a link, and from no other
+    home that a link leads to.
   - The search under the lane homes skips folders named `node_modules`,
     `.git`, `plugins`, `skills`, `logs` and `tmp`. It doesn't look for more
     session folders inside one it has found, but it reads every session file
