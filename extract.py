@@ -1290,30 +1290,32 @@ def _scan_files(scan_fn, paths, workers, size=16):
             process.join()
 
 
-def _keep_read_rows(res, last, same_rules):
-    """Add to ``res``, a Claude file's new result, what ``last``, its earlier one, has of requests and the file no longer has.
+_REQUEST_KEY = re.compile(r"[^:#]+(?<!\.jsonl):[^:#]+")      # message:request, and not a uuid or file:line
+
+
+def _lost_rows(rows, last, last_version, version):
+    """The rows of ``last``, a Claude file's earlier result, that its new ``rows`` don't make up for.
 
     A log only grows, unless something replaces it: when a session sits in two
     project folders, one copy can be overwritten with the other, and what only
-    this copy had is gone. Those requests were made and billed.
+    this copy had is gone. Those requests were made and billed. A request
+    counts as the last version of the scan that read it understood it, with
+    the most that its records showed (dedupe_claude_rows). So each of these
+    rows carries its version: [key, day, model, vector, version].
 
-    Only a request with both of its ids has a key that stays the same wherever
-    its records turn up, so only those are kept. Their rows can repeat, as in
-    copies: dedupe_claude_rows counts the most that they show. A row counted by
-    older rules could show too much, so it stays only if the file has nothing
-    of its message.
+    Only the key of a request with both ids is the same wherever its records
+    turn up. A record without one of them goes with its line.
     """
     def message(row):
         return str(row[0]).partition("#")[0].partition(":")[0]
 
-    known = {message(row) for row in last.get("rows", [])
-             if ":" in str(row[0]) and ".jsonl:" not in str(row[0])}       # not a uuid, nor a file and line
-    if same_rules:
-        here = {(key, day, model, *vector) for key, day, model, vector in res["rows"]}
-    else:
-        known -= {message(row) for row in res["rows"]}
-    res["rows"] += [row for row in last.get("rows", []) if message(row) in known
-                    and not (same_rules and (*row[:3], *row[3]) in here)]
+    old = [[*row[:4], row[4] if len(row) > 4 else last_version] for row in last.get("rows", [])
+           if all(isinstance(field, str) for field in row[:3])]
+    requests = {message(row) for row in old if _REQUEST_KEY.fullmatch(row[0])}
+    here = {repr([*row]) for row in rows}
+    read = {message(row) for row in rows}
+    return [row for row in old if message(row) in requests
+            and (repr(row[:4]) not in here if row[4] == version else message(row) not in read)]
 
 
 def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open, closed=None):
@@ -1323,7 +1325,7 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open
     accounting-rule changes rescan every still-present file. Rotated files
     keep serving whatever algo version they were last scanned with (best
     available — their bytes are gone). So do the requests that a Claude file
-    has lost since its last scan (_keep_read_rows).
+    has lost since its last scan (_lost_rows).
 
     ``may_open`` holds the paths that access.py lets us open. Any other file
     keeps its last result, if there is one, and once it has changed it's
@@ -1368,7 +1370,7 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open
                     on_disk.discard(p)      # it can't be read, so its last result stays
                 else:
                     if client == "claudecode" and p in cached:
-                        _keep_read_rows(res, json.loads(cached[p][2]), cached[p][3] == algo)
+                        res["rows"] += _lost_rows(res["rows"], json.loads(cached[p][2]), cached[p][3], algo)
                     results[p] = res
                     con.execute(
                         "INSERT OR REPLACE INTO files "
@@ -1705,7 +1707,7 @@ def dedupe_claude_rows(claude_results, origin_for_path):
         if not res:
             continue
         origin = origin_for_path(path)
-        for key, day, model, v in res.get("rows", []):
+        for key, day, model, v, *_ in res.get("rows", []):
             row = (day, origin, model, v)
             cur = picked.get(key)
             if cur is not None and v != cur[3]:

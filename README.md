@@ -93,9 +93,10 @@ content, no file paths, no project names.
 - **A Claude request once read stays.** Session files get deleted, and a
   session that sits in two project folders can have one copy overwritten with
   the other. The scan cache keeps what a deleted file had, and the requests
-  that an overwritten one no longer has. A record without a message id or a
-  request id is the exception: it goes when its file is overwritten, because
-  it couldn't be recognized if it came back.
+  that an overwritten one no longer has. Each counts as the last version of
+  the scan that read it understood it, with the most that its records showed.
+  A record without a message id or a request id goes when its file is
+  overwritten, because it couldn't be recognized if it came back.
 - **Calls inside a Claude request.** Claude Code can ask a second model, the
   advisor, for advice in the middle of a request. The request's top-level usage
   [leaves the advisor's tokens out](https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool)
