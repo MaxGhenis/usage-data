@@ -56,10 +56,11 @@ Claude accounting
 Assistant events carry per-request ``usage``. One API request can emit
 several records sharing (message.id, requestId): stream snapshots inside
 subagent transcripts (the first is the message_start placeholder with
-output_tokens~1; the last carries the billed totals), verbatim copies
-in resumed-session files, and occasional truncated copies. Dedup is
-therefore global by (message.id, requestId), keeping the most complete
-record (largest token total) — bill-faithful for streams, a no-op for
+output_tokens~1; the last normally carries the billed totals, but some
+transcripts end without it), verbatim copies in resumed-session files,
+and occasional truncated copies. Dedup is therefore global by
+(message.id, requestId), counting the most that a request's records show —
+bill-faithful for streams that have their last record, a no-op for
 verbatim copies, and independent of file order. cache_creation is
 captured, split 5m/1h when the breakdown is present (they bill
 differently).
@@ -155,7 +156,9 @@ N_FIELDS = 5
 # name.
 CODEX_HISTORY_VERSION = 5  # the fixed boundary between settled and live cache rows
 CODEX_SCAN_ALGO = 5  # v3: counters kept, requests priced; v5: whose counter each one is
-CLAUDE_SCAN_ALGO = 2  # v2: fast-mode requests scanned as "<model>-fast"
+CLAUDE_SCAN_ALGO = 3  # v2: fast-mode requests scanned as "<model>-fast"; v3: advisor and compaction calls, all cache writes
+
+SAVE_EVERY = 1000  # files scanned between two commits of the cache
 
 HUMAN_ORIGINS = {"human_direct", "human_delegated"}
 
@@ -1072,6 +1075,58 @@ def _reconcile_codex_result(result, parents=(), base_totals=(), repeated=0, all_
 # ─────────────────────────────────────────────────────────
 # Claude scanner
 # ─────────────────────────────────────────────────────────
+def _claude_vector(usage):
+    """[input, 5m cache write, 1h cache write, cache read, output] of a usage block.
+
+    The total of the cache writes counts, and the split only says how much of it
+    is billed at the 1-hour rate. In a request with an advisor's call, the
+    top-level split covers just the part before the call, but each part (an
+    iteration of type "message") has its own, so the split that covers more
+    counts. In the copy of a request that Claude Code makes when it compacts,
+    the total is zero and the split isn't, so there the split is all there is.
+    """
+    def count(block, name):
+        value = block.get(name) if isinstance(block, dict) else None
+        return max(value, 0) if type(value) is int else 0
+
+    def split(blocks):
+        blocks = [block.get("cache_creation") for block in blocks]
+        return [sum(count(block, name) for block in blocks)
+                for name in ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")]
+
+    cw5, cw1 = max(split([usage]), split(_iterations(usage, "message")), key=sum)
+    total = count(usage, "cache_creation_input_tokens")
+    if total:
+        cw1 = min(cw1, total)
+        cw5 = total - cw1       # without a split, all of it
+    return [count(usage, "input_tokens"), cw5, cw1,
+            count(usage, "cache_read_input_tokens"), count(usage, "output_tokens")]
+
+
+def _iterations(usage, *types):
+    """The parts of a request that are of these types."""
+    parts = usage.get("iterations")
+    return [part for part in (parts if isinstance(parts, list) else ())
+            if isinstance(part, dict) and part.get("type") in types]
+
+
+def _claude_side_calls(message, day, model, usage):
+    """One row for each call inside a request that its top-level usage leaves out.
+
+    Anthropic bills an advisor at the rates of its own model, and a compaction
+    at the request's. A request's later records repeat its calls in the same
+    order, so with a key made of the message's id and the call's place each
+    call counts once, like the request.
+    """
+    for place, call in enumerate(_iterations(usage, "advisor_message", "compaction")):
+        name = model
+        if call["type"] == "advisor_message":
+            name = _id_str(call.get("model")) or "(unknown)"
+            if call.get("speed") == "fast":
+                name = f"{name}-fast"
+        yield f"{message}#{place}", day, name, _claude_vector(call)
+
+
 def scan_claude_file(path: str):
     """One transcript -> rows [(dedup_key, day, model, [5])].
 
@@ -1103,24 +1158,10 @@ def scan_claude_file(path: str):
                 mid = msg.get("id")
                 rid = obj.get("requestId")
                 key = f"{mid}:{rid}" if (mid and rid) else (obj.get("uuid") or f"{os.path.basename(path)}:{i}")
-                cw_total = int(usage.get("cache_creation_input_tokens", 0) or 0)
-                cc = usage.get("cache_creation") or {}
-                cw5 = int(cc.get("ephemeral_5m_input_tokens", 0) or 0)
-                cw1 = int(cc.get("ephemeral_1h_input_tokens", 0) or 0)
-                if cw5 + cw1 == 0:
-                    cw5 = cw_total  # no breakdown -> assume 5m
-                rows.append((
-                    key,
-                    (obj.get("timestamp") or "")[:10],
-                    model,
-                    [
-                        int(usage.get("input_tokens", 0) or 0),
-                        cw5,
-                        cw1,
-                        int(usage.get("cache_read_input_tokens", 0) or 0),
-                        int(usage.get("output_tokens", 0) or 0),
-                    ],
-                ))
+                day = (obj.get("timestamp") or "")[:10]
+                rows.append((key, day, model, _claude_vector(usage)))
+                # The records of a message share its id even where one has no request id.
+                rows.extend(_claude_side_calls(mid or key, day, model, usage))
     except OSError:
         return None
     return {"rows": rows}
@@ -1295,19 +1336,22 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open
 
     if todo:
         with closing(_scan_files(scan_fn, [t[0] for t in todo], workers)) as scanned:
-            for (p, size, mtime), (_path, res) in zip(todo, scanned):
+            for n, ((p, size, mtime), (_path, res)) in enumerate(zip(todo, scanned), 1):
                 if res is None:
-                    res = {}
-                results[p] = res
-                con.execute(
-                    "INSERT OR REPLACE INTO files "
-                    "(path, stem, client, size, mtime, present, result, algo) "
-                    "VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
-                    # Reconciliation derives a Codex file's requests anew each time.
-                    (p, Path(p).stem, client, size, mtime,
-                     json.dumps({k: v for k, v in res.items() if k != "events"}), algo),
-                )
-                res["_cache"] = {"algo": algo, "present": True}
+                    on_disk.discard(p)      # it can't be read, so its last result stays
+                else:
+                    results[p] = res
+                    con.execute(
+                        "INSERT OR REPLACE INTO files "
+                        "(path, stem, client, size, mtime, present, result, algo) "
+                        "VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
+                        # Reconciliation derives a Codex file's requests anew each time.
+                        (p, Path(p).stem, client, size, mtime,
+                         json.dumps({k: v for k, v in res.items() if k != "events"}), algo),
+                    )
+                    res["_cache"] = {"algo": algo, "present": True}
+                if n % SAVE_EVERY == 0:
+                    con.commit()    # a new algo reads every file, and a stopped scan goes on from here
         con.commit()
 
     # Rotated/archived files: keep cached results, marked absent.
@@ -1590,13 +1634,12 @@ def _snapshot_rank(day, origin, model, v):
     """Total order on one request's records: the most complete one wins.
 
     A request's records are its stream snapshots (the message_start
-    placeholder with output_tokens~1, then the billed final) plus copies
+    placeholder with output_tokens~1, then normally the billed final) plus copies
     in other files — verbatim resume copies, and occasionally truncated
     ones carrying only part of the usage. The billed final dominates the
-    others componentwise (true for all but 2 of the 1,034,078
-    multi-record requests in the 2026-09-28 scan cache), so the largest
-    token total picks it. (In those two, the largest total may be a
-    placeholder: about $0.10 in all, and ccusage keeps the same record.) The trailing fields only break exact ties,
+    others componentwise (true for all but 2 of the 808,763 requests
+    whose records differ in the 2026-12-30 scan cache), so the largest
+    token total picks it. The trailing fields only break exact ties,
     making the pick independent of file and line order; an identical
     record present in both a human- and an automated-origin file counts
     as "human" (the larger string).
@@ -1604,16 +1647,30 @@ def _snapshot_rank(day, origin, model, v):
     return (sum(v), v[4], tuple(v), day, model, origin)
 
 
+def _most_complete(a, b):
+    """The most that two records of one request show, whichever of them shows it.
+
+    A deleted file keeps its last scan, and before v3 that missed the cache
+    writes after an advisor's call. So an old record can have all the output
+    and a truncated copy all the cache writes. Of two equal totals of cache
+    writes, the one with more at the 1-hour rate counts: without a split,
+    all of them would be at the 5-minute rate.
+    """
+    writes = max(a[1:3], b[1:3], key=lambda split: (sum(split), split[1]))
+    return [max(a[0], b[0]), *writes, max(a[3], b[3]), max(a[4], b[4])]
+
+
 def dedupe_claude_rows(claude_results, origin_for_path):
     """Global dedup of scanned Claude rows: one record per request.
 
-    {key: (day, origin, model, vector)} for each (message.id, requestId),
-    keeping the most complete record (_snapshot_rank). Until 2026-09-28
+    {key: (day, origin, model, vector)} for each (message.id, requestId):
+    day, origin and model of the most complete record (_snapshot_rank) and
+    the most that its records show (_most_complete). Until 2026-09-28
     the LAST record in path-then-line order won, which picked a truncated
     resume copy over the billed record whenever the copy's file sorted
     later (July 2026: -$40 at list prices).
     """
-    picked = {}
+    picked, vectors = {}, {}     # vectors: only for requests whose records differ
     for path in sorted(claude_results):
         res = claude_results[path]
         if not res:
@@ -1622,8 +1679,12 @@ def dedupe_claude_rows(claude_results, origin_for_path):
         for key, day, model, v in res.get("rows", []):
             row = (day, origin, model, v)
             cur = picked.get(key)
+            if cur is not None and v != cur[3]:
+                vectors[key] = _most_complete(vectors.get(key, cur[3]), v)
             if cur is None or _snapshot_rank(*row) > _snapshot_rank(*cur):
                 picked[key] = row
+    for key, v in vectors.items():
+        picked[key] = (*picked[key][:3], v)
     return picked
 
 

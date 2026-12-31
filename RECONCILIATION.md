@@ -103,7 +103,7 @@ tracker shared:
 The same rebuild fixed a latent Claude bug the logpile comparison exposed:
 subagent transcripts emit several usage records per `(message.id,
 requestId)` — the first is the message_start placeholder with
-`output_tokens≈1`, the last carries the billed totals — and first-wins
+`output_tokens≈1`, the last normally carries the billed totals — and first-wins
 dedup kept the placeholder (July 2026 alone: 71M output tokens
 undercounted, ~$3.5k). Dedup is now last-wins. The Claude history seed was
 also regenerated from the ledger's post-review native columns with

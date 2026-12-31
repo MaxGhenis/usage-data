@@ -1,6 +1,7 @@
 """Unit tests for the usage-extraction accounting rules."""
 
 import json
+import sqlite3
 import sys
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -347,11 +348,211 @@ class TestClaudeScanner:
         assert scan_claude_file(str(f))["rows"] == []
 
 
+class TestClaudeSideCalls:
+    """Calls that a request's top-level usage leaves out: an advisor's and a compaction's."""
+
+    MAIN = {"type": "message", "input_tokens": 4, "cache_creation_input_tokens": 10,
+            "cache_read_input_tokens": 900, "output_tokens": 26}
+    ADVISOR = {"type": "advisor_message", "model": "claude-fable-5-2", "input_tokens": 176236,
+               "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 12059}
+    COMPACTION = {"type": "compaction", "input_tokens": 180000, "cache_creation_input_tokens": 50,
+                  "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 50},
+                  "cache_read_input_tokens": 7, "output_tokens": 3500}
+
+    def _line(self, iterations, mid="m1", rid="r1", speed=None, out=26, **message):
+        line = json.loads(_claude_line("2026-12-28T10:00:00.000Z", "claude-opus-5-6", mid, rid, 4, 10, 900, out))
+        line["message"]["usage"]["iterations"] = iterations
+        if speed:
+            line["message"]["usage"]["speed"] = speed
+        return json.dumps(line)
+
+    def _count(self, tmp_path, files):
+        results = {}
+        for name, lines in files.items():
+            write_lines(tmp_path / name, lines)
+            results[name] = scan_claude_file(str(tmp_path / name))
+        daily = extract.DailyUsage()
+        extract.aggregate_claude(extract.dedupe_claude_rows(results, lambda p: "human"), daily)
+        return {m: list(v) for m, v in daily["2026-12-28"]["human"]["claude"].items()}
+
+    def test_an_advisor_counts_under_its_own_model(self, tmp_path):
+        assert self._count(tmp_path, {"a.jsonl": [self._line([self.MAIN, self.ADVISOR, self.MAIN])]}) == {
+            "claude-opus-5-6": [4, 10, 0, 900, 26], "claude-fable-5-2": [176236, 0, 0, 0, 12059]}
+
+    def test_snapshots_and_copies_count_each_call_once(self, tmp_path):
+        done = self._line([self.MAIN, self.ADVISOR, self.MAIN, self.ADVISOR])
+        lines = [self._line([self.MAIN], out=1), done, done]
+        assert self._count(tmp_path, {"a.jsonl": lines, "resumed.jsonl": lines}) == {
+            "claude-opus-5-6": [4, 10, 0, 900, 26], "claude-fable-5-2": [2 * 176236, 0, 0, 0, 2 * 12059]}
+
+    def test_a_copy_made_by_a_compaction_adds_nothing(self, tmp_path):
+        """Claude Code 2.1.321 repeats the last request in the continued file, with zeros at the top level only."""
+        line = json.loads(self._line([self.MAIN, self.ADVISOR]))
+        copy = json.loads(json.dumps(line))
+        copy["message"]["usage"].update({
+            "input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+            "cache_creation": {"ephemeral_5m_input_tokens": 10, "ephemeral_1h_input_tokens": 0}})
+        for names in (("a.jsonl", "z.jsonl"), ("z.jsonl", "a.jsonl")):
+            assert self._count(tmp_path, {names[0]: [json.dumps(line)], names[1]: [json.dumps(copy)]}) == {
+                "claude-opus-5-6": [4, 10, 0, 900, 26], "claude-fable-5-2": [176236, 0, 0, 0, 12059]}
+
+    def test_a_compactions_copy_alone_counts_what_it_shows(self, tmp_path):
+        copy = json.loads(self._line([self.MAIN, self.ADVISOR]))
+        copy["message"]["usage"].update({
+            "input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+            "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 10}})
+        assert self._count(tmp_path, {"a.jsonl": [json.dumps(copy)]}) == {
+            "claude-opus-5-6": [0, 0, 10, 0, 0], "claude-fable-5-2": [176236, 0, 0, 0, 12059]}
+
+    @pytest.mark.parametrize("gone, left", [("a", "z"), ("z", "a")])
+    def test_a_compactions_copy_corrects_the_split_of_a_deleted_file(self, tmp_path, monkeypatch, gone, left):
+        """Scans before v3 took all cache writes for 5-minute ones when the first part had none."""
+        monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "cache.sqlite")
+        part = {"type": "message", "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 24000}}
+        copy = json.loads(self._line([self.MAIN, self.ADVISOR, part]))
+        copy["message"]["usage"].update(dict.fromkeys(
+            ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"), 0))
+        path = str(tmp_path / f"{left}.jsonl")
+        write_lines(Path(path), [json.dumps(copy)])
+        con = extract._cache_conn()
+        old = json.dumps({"rows": [["m1:r1", "2026-12-28", "claude-opus-5-6", [4, 24000, 0, 0, 1000]]]})
+        con.execute("INSERT INTO files VALUES (?, ?, 'claudecode', 1, 1.0, 1, ?, 2)", (str(tmp_path / f"{gone}.jsonl"), gone, old))
+        con.commit()
+        for _ in range(2):      # and again with the cache reopened, when no file is read
+            results = extract._scan_with_cache(con, "claudecode", [path], scan_claude_file, 1,
+                                               algo=extract.CLAUDE_SCAN_ALGO, may_open={path})
+            picked = extract.dedupe_claude_rows(results, lambda p: "human")
+            assert {key: row[3] for key, row in picked.items()} == {
+                "m1:r1": [4, 0, 24000, 0, 1000], "m1#0": [176236, 0, 0, 0, 12059]}
+            con.close()
+            con = extract._cache_conn()
+        con.close()
+
+    @pytest.mark.parametrize("splits, expected", [
+        ([(0, 1508), (0, 903)], [0, 2411]),         # as Claude Code writes it: the top level has only the first
+        ([(0, 1508), (903, 0)], [903, 1508]),
+        ([(0, 1508), None], [903, 1508]),           # a part without one: the rest of the total at 5 minutes
+        ([(0, 1508), (0, 9000)], [0, 2411]),        # never more than the total
+        ([(0, 0), (0, 0)], [903, 1508]),            # parts that show less than the top level
+        ([(), ()], [903, 1508]),
+        ([("?", None), (None, "?")], [903, 1508]),
+    ])
+    def test_cache_writes_after_an_advisors_call_count(self, tmp_path, splits, expected):
+        line = json.loads(_claude_line("2026-12-28T10:00:00.000Z", "claude-opus-5-6", "m1", "r1", 4, 2411, 553892, 431))
+        parts = [{"type": "message", "input_tokens": 2, "output_tokens": 1} for _ in splits]
+        for part, split in zip(parts, splits):
+            if split is not None:
+                part["cache_creation"] = dict(zip(("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"), split))
+        line["message"]["usage"].update(cache_creation={"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 1508},
+                                        iterations=[parts[0], self.ADVISOR, parts[1]])
+        counted = self._count(tmp_path, {"a.jsonl": [json.dumps(line)]})
+        assert counted["claude-opus-5-6"] == [4, *expected, 553892, 431]
+        assert counted["claude-fable-5-2"] == [176236, 0, 0, 0, 12059]
+
+    @pytest.mark.parametrize("total, expected", [(0, [3, 7]), (None, [3, 7]), (10, [3, 7]), (6, [0, 6]), (12, [5, 7])])
+    def test_the_total_of_the_cache_writes_counts(self, total, expected):
+        """Without one, or with the zero in a compaction's copy, the split is all there is."""
+        usage = {"cache_creation": {"ephemeral_5m_input_tokens": 3, "ephemeral_1h_input_tokens": 7}}
+        if total is not None:
+            usage["cache_creation_input_tokens"] = total
+        assert extract._claude_vector(usage) == [0, *expected, 0, 0]
+
+    def test_two_requests_count_their_calls_separately(self, tmp_path):
+        lines = [self._line([self.MAIN, self.ADVISOR], mid=m, rid=r) for m, r in (("m1", "r1"), ("m2", "r2"))]
+        assert self._count(tmp_path, {"a.jsonl": lines})["claude-fable-5-2"] == [2 * 176236, 0, 0, 0, 2 * 12059]
+
+    def test_a_compaction_counts_under_the_requests_model(self, tmp_path):
+        assert self._count(tmp_path, {"a.jsonl": [self._line([self.COMPACTION, self.MAIN])]}) == {
+            "claude-opus-5-6": [180004, 10, 50, 907, 3526]}
+        assert set(self._count(tmp_path, {"b.jsonl": [self._line([self.COMPACTION], speed="fast")]})) == {
+            "claude-opus-5-6-fast"}
+        named = {**self.COMPACTION, "model": "claude-opus-5-6"}
+        assert set(self._count(tmp_path, {"c.jsonl": [self._line([named], speed="fast")]})) == {
+            "claude-opus-5-6-fast"}
+
+    @pytest.mark.parametrize("without", [{"a.jsonl", "b.jsonl"}, {"a.jsonl"}, {"b.jsonl"}])
+    def test_records_without_a_request_id_share_the_message(self, tmp_path, without):
+        files = {}
+        for name in ("a.jsonl", "b.jsonl"):
+            line = json.loads(self._line([self.MAIN, self.ADVISOR]))
+            line["uuid"] = name
+            if name in without:
+                del line["requestId"]
+            files[name] = [json.dumps(line)]
+        assert self._count(tmp_path, files)["claude-fable-5-2"] == [176236, 0, 0, 0, 12059]
+
+    @pytest.mark.parametrize("mid", [None, 7, ["x"], {"x": 1}])
+    def test_an_odd_message_id_never_stops_the_count(self, tmp_path, mid):
+        line = json.loads(self._line([self.MAIN, self.ADVISOR], mid=mid))
+        del line["requestId"]
+        line["uuid"] = "u"
+        assert self._count(tmp_path, {"a.jsonl": [json.dumps(line)], "copy.jsonl": [json.dumps(line)]}) == {
+            "claude-opus-5-6": [4, 10, 0, 900, 26], "claude-fable-5-2": [176236, 0, 0, 0, 12059]}
+
+    def test_an_advisor_has_its_own_speed(self, tmp_path):
+        fast = {**self.ADVISOR, "speed": "fast"}
+        assert set(self._count(tmp_path, {"a.jsonl": [self._line([self.ADVISOR], speed="fast")]})) == {
+            "claude-opus-5-6-fast", "claude-fable-5-2"}
+        assert set(self._count(tmp_path, {"b.jsonl": [self._line([fast])]})) == {
+            "claude-opus-5-6", "claude-fable-5-2-fast"}
+
+    def test_an_advisor_without_a_model_is_reported_not_guessed(self, tmp_path):
+        nameless = {k: v for k, v in self.ADVISOR.items() if k != "model"}
+        assert self._count(tmp_path, {"a.jsonl": [self._line([nameless])]})["(unknown)"] == [176236, 0, 0, 0, 12059]
+
+    @pytest.mark.parametrize("iterations", [
+        None, [], "x", [None, 3], [{"type": []}, {"type": {}}, {}], [MAIN, MAIN], [MAIN, {**MAIN, "type": "fallback_message", "model": "claude-opus-5-5"}]])
+    def test_the_rest_is_in_the_top_level_already(self, tmp_path, iterations):
+        assert self._count(tmp_path, {"a.jsonl": [self._line(iterations)]}) == {"claude-opus-5-6": [4, 10, 0, 900, 26]}
+
+    @pytest.mark.parametrize("odd", ["?", None, [], {}, 1.5, True, -3])
+    def test_a_counter_that_is_no_number_counts_as_zero(self, tmp_path, odd):
+        advisor = {**self.ADVISOR, "input_tokens": odd, "cache_read_input_tokens": odd, "cache_creation": odd}
+        assert self._count(tmp_path, {"a.jsonl": [self._line([self.MAIN, advisor])]}) == {
+            "claude-opus-5-6": [4, 10, 0, 900, 26], "claude-fable-5-2": [0, 0, 0, 0, 12059]}
+
+    @pytest.mark.parametrize("model", [None, "", [], {}])
+    def test_an_advisor_with_an_odd_model_is_reported_too(self, tmp_path, model):
+        assert self._count(tmp_path, {"a.jsonl": [self._line([{**self.ADVISOR, "model": model}])]}) == {
+            "claude-opus-5-6": [4, 10, 0, 900, 26], "(unknown)": [176236, 0, 0, 0, 12059]}
+
+    @pytest.mark.parametrize("before, now, expected", [
+        ([4, 24000, 0, 0, 1000], [4, 0, 24000, 0, 1000], [4, 0, 24000, 0, 1000]),   # all of them after the call
+        ([4, 0, 15000, 0, 1000], [4, 0, 24000, 0, 1], [4, 0, 24000, 0, 1000]),      # and only a snapshot is left
+        ([4, 0, 15000, 0, 1000], [0, 0, 0, 0, 0], [4, 0, 15000, 0, 1000]),          # or a compaction's copy
+    ])
+    def test_a_deleted_file_of_the_version_before_adds_what_only_it_has(self, before, now, expected):
+        rows = {name: {"rows": [["m1:r1", "2026-12-28", "claude-opus-5-6", v]]}
+                for name, v in (("gone", before), ("left", now))}
+        for names in (("gone", "left"), ("left", "gone")):
+            results = {str(n): rows[name] for n, name in enumerate(names)}
+            assert extract.dedupe_claude_rows(results, lambda p: "human") == {
+                "m1:r1": ("2026-12-28", "human", "claude-opus-5-6", expected)}
+
+    def test_a_file_of_the_version_before_is_read_again(self, tmp_path):
+        """And one that is gone keeps its earlier result."""
+        path = tmp_path / "a.jsonl"
+        write_lines(path, [self._line([self.MAIN, self.ADVISOR])])
+        gone = str(tmp_path / "gone.jsonl")
+        con = sqlite3.connect(":memory:")
+        con.execute("CREATE TABLE files (path TEXT PRIMARY KEY, stem TEXT, client TEXT, size INTEGER, "
+                    "mtime REAL, present INTEGER, result TEXT, algo INTEGER)")
+        st = path.stat()
+        old = json.dumps({"rows": [["m1:r1", "2026-12-28", "claude-opus-5-6", [4, 10, 0, 900, 26]]]})
+        for p, size, mtime in ((str(path), st.st_size, st.st_mtime), (gone, 1, 1.0)):
+            con.execute("INSERT INTO files VALUES (?, ?, 'claudecode', ?, ?, 1, ?, ?)",
+                        (p, Path(p).stem, size, mtime, old, extract.CLAUDE_SCAN_ALGO - 1))
+        results = extract._scan_with_cache(con, "claudecode", [str(path)], scan_claude_file, 1,
+                                           algo=extract.CLAUDE_SCAN_ALGO, may_open={str(path)})
+        assert [row[2] for row in results[str(path)]["rows"]] == ["claude-opus-5-6", "claude-fable-5-2"]
+        assert [row[2] for row in results[gone]["rows"]] == ["claude-opus-5-6"]
+
+
 class TestClaudeDedup:
     def test_stream_snapshots_last_wins(self, tmp_path):
         # Subagent transcripts emit several records per API request: the
         # first is the message_start placeholder (output_tokens ~1), the
-        # last carries the billed totals. Last occurrence must win.
+        # last normally carries the billed totals, and it must win.
         f = tmp_path / "agent-a1.jsonl"
         write_lines(f, [
             _claude_line("2026-07-02T10:00:00.000Z", "claude-fable-5",
