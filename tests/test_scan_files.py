@@ -158,36 +158,99 @@ def test_a_file_that_cannot_be_read_keeps_its_last_result(tmp_path, monkeypatch)
     con.close()
 
 
-def request(message, output, request_id="r", advisor=False):
+def record(output, message="msg_1", request="r", **more):
+    """One line of a session file. With ``calls``, an advisor's call and a compaction inside the request."""
     usage = {"input_tokens": 1, "output_tokens": output}
-    if advisor:
-        usage["iterations"] = [{"type": "advisor_message", "model": "claude-fable-5-2", "input_tokens": 5}]
-    return json.dumps({"type": "assistant", "timestamp": "2026-12-22T17:00:00Z", "requestId": request_id,
+    if more.pop("calls", False):
+        usage["iterations"] = [{"type": "advisor_message", "model": "claude-fable-5-2", "output_tokens": 5},
+                               {"type": "compaction", "output_tokens": 6}]
+    return json.dumps({"type": "assistant", "timestamp": "2026-12-22T17:00:00Z", "requestId": request, **more,
                        "message": {"id": message, "model": "claude-opus-5-6", "usage": usage}}) + "\n"
 
 
-@pytest.mark.parametrize("last_algo", [2, 3])
-def test_a_request_once_read_stays_when_its_file_is_overwritten(tmp_path, monkeypatch, last_algo):
-    """December 30, 2026: one copy of a session was overwritten with the other, which lacked 1,839 of its requests."""
+def scan_without_calls(path):
+    """As version 2 did."""
+    return {"rows": [row for row in extract.scan_claude_file(path)["rows"] if "#" not in str(row[0])]}
+
+
+@pytest.fixture
+def log(tmp_path, monkeypatch):
+    """One session file: .has(*lines) overwrites it and returns the output tokens of each request after a refresh."""
     monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "cache.sqlite")
-    log, con = tmp_path / "a.jsonl", extract._cache_conn()
 
-    def outputs(algo=3):
-        results = extract._scan_with_cache(
-            con, "claudecode", [str(log)], extract.scan_claude_file, 1, algo=algo, may_open={str(log)})
-        picked = extract.dedupe_claude_rows(results, lambda path: "human")
-        assert len(results[str(log)]["rows"]) == len(picked)
-        return {key: row[3][4] for key, row in picked.items()}
+    class Log:
+        path = tmp_path / "a.jsonl"
 
-    log.write_text(request("both", 1) + request("only here", 20, advisor=True))
-    before = {"both:r": 1, "only here:r": 20, "only here#0": 0}
-    assert outputs(last_algo) == before
-    log.write_text(request("both", 7) + request("new", 300))
-    after = {**before, "both:r": 7, "new:r": 300}
-    assert outputs() == after
-    assert outputs() == after                           # unchanged: from the cache
-    log.write_text(request("both", 7) + request("new", 300) + request("later", 4000))
-    assert outputs() == {**after, "later:r": 4000}      # and after every further scan
-    log.unlink()
-    assert extract._scan_with_cache(con, "claudecode", [], extract.scan_claude_file, 1, algo=3, may_open=set())
-    con.close()
+        def has(self, *lines, scan_fn=extract.scan_claude_file, algo=3):
+            self.path.write_text("".join(lines))
+            return self.counts(scan_fn, algo)
+
+        def counts(self, scan_fn=extract.scan_claude_file, algo=3):
+            files = [str(self.path)] if self.path.exists() else []
+            with closing(extract._cache_conn()) as con:
+                results = extract._scan_with_cache(
+                    con, "claudecode", files, scan_fn, 1, algo=algo, may_open=set(files))
+            self.rows = [tuple(row) for row in results[str(self.path)]["rows"]]
+            picked = extract.dedupe_claude_rows(results, lambda path: "human")
+            return {key: row[3][4] for key, row in picked.items()}
+
+        def has_these_rows(self):
+            return self.rows == extract.scan_claude_file(str(self.path))["rows"]
+    return Log()
+
+
+@pytest.mark.parametrize("last_scan, last_algo, calls", [
+    (scan_without_calls, 2, {}), (extract.scan_claude_file, 3, {"msg_a#0": 5, "msg_a#1": 6})])
+def test_a_request_once_read_stays_when_its_file_is_overwritten(log, last_scan, last_algo, calls):
+    """December 30, 2026: one copy of a session was overwritten with the other, which lacked 1,839 of its requests."""
+    both, only_here = record(1, "msg_b"), record(20, "msg_a", calls=True)
+    before = {"msg_b:r": 1, "msg_a:r": 20, **calls}
+    assert log.has(both, only_here, scan_fn=last_scan, algo=last_algo) == before
+    both, new, later = record(7, "msg_b"), record(300, "msg_n"), record(4000, "msg_l")
+    after = {**before, "msg_b:r": 7, "msg_n:r": 300}
+    assert log.has(both, new) == after
+    assert log.counts() == after                                        # unchanged: from the cache
+    assert log.has(both, new, later) == {**after, "msg_l:r": 4000}      # and after every further scan
+    log.path.unlink()
+    assert log.counts() == {**after, "msg_l:r": 4000}
+
+
+def test_what_a_file_still_has_is_kept_once(log):
+    lines = [record(1), record(30, calls=True), record(2, "msg_2")]
+    log.has(*lines)
+    log.has(*lines, record(4, "msg_3"))
+    assert len(log.rows) == 6 and log.has_these_rows()
+
+
+def test_a_request_keeps_the_most_that_its_file_ever_showed(log):
+    """The other copy of a session can end in the middle of a request, with its placeholder."""
+    full = {"msg_1:r": 105, "msg_1#0": 5, "msg_1#1": 6}
+    assert log.has(record(105, calls=True)) == full
+    assert log.has(record(1)) == full
+    assert log.has(record(105, calls=True)) == full
+
+
+def scan_too_much(path):
+    """As a version with a mistake might have."""
+    return {"rows": [(key, day, model, [n * 3 for n in vector])
+                     for key, day, model, vector in extract.scan_claude_file(path)["rows"]]}
+
+
+def test_older_rules_say_nothing_about_a_message_that_the_file_still_has(log):
+    assert log.has(record(30, calls=True), scan_fn=scan_too_much, algo=2) == {"msg_1:r": 90, "msg_1#0": 15, "msg_1#1": 18}
+    assert log.has(record(30), record(1, "msg_2")) == {"msg_1:r": 30, "msg_2:r": 1}
+
+
+@pytest.mark.parametrize("before, after", [
+    # The same record, with and without one of its ids.
+    (record(30, request=None, uuid="u", calls=True), record(30, uuid="u", calls=True)),
+    (record(30, request=None, uuid="u", calls=True), record(30, message=None, request=None, uuid="u", calls=True)),
+    (record(30, message=None, uuid=1234), record(30, uuid=1234)),
+    (record(30, message=None, request=None), record(30)),
+])
+def test_a_record_without_both_ids_goes_with_its_line(log, before, after):
+    log.has(before)
+    log.has(after)
+    assert log.has_these_rows()
+    log.has(after, record(1, "msg_2"))
+    assert log.has_these_rows()
