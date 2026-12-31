@@ -161,6 +161,7 @@ def test_failed_reads_keep_the_figures_of_a_transcript_that_goes_during_the_scan
     monkeypatch.setattr(extract, "CODEX_ROOTS", [])
     monkeypatch.setattr(extract, "CLAUDE_ROOT", projects)
     monkeypatch.setattr(extract, "COWORK", tmp_path / "none")
+    monkeypatch.setattr(extract, "LOGINS", tmp_path / "none")
     monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "scan-cache.sqlite")
     monkeypatch.setattr(extract, "SEED_PATH", tmp_path / "none.json")
     monkeypatch.setattr(build_usage, "PAGE", tmp_path / "usage.json")

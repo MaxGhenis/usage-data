@@ -7,6 +7,7 @@ import sqlite3
 import time
 from contextlib import closing
 from multiprocessing.connection import Connection
+from pathlib import Path
 
 import pytest
 
@@ -154,24 +155,30 @@ def test_a_file_that_cannot_be_read_keeps_its_last_result(tmp_path, monkeypatch)
     con.close()
 
 
-def test_cowork_sessions_are_claude_code_sessions(tmp_path, monkeypatch):
-    """Each has a Claude home of its own. Other .jsonl files, such as its audit log, aren't session files."""
+def test_claude_code_has_other_homes(tmp_path, monkeypatch):
+    """One for each Subfleet login and one for each Cowork session, where other .jsonl files, such as its audit log, aren't session files."""
     monkeypatch.setattr(extract, "CODEX_ROOTS", [])
     monkeypatch.setattr(extract, "CLAUDE_ROOT", tmp_path / ".claude/projects")
+    monkeypatch.setattr(extract, "LOGINS", tmp_path / "logins")
     monkeypatch.setattr(extract, "COWORK", tmp_path / "cowork")
     monkeypatch.setattr(extract.antigravity, "files", lambda: [])
-    ours = [tmp_path / name for name in (
-        ".claude/projects/a/1.jsonl",
-        "cowork/user/org/local_1/.claude/projects/b/2.jsonl",
-        "cowork/user/org/local_1/.claude/projects/b/2/subagents/agent-3.jsonl",
-        "cowork/user/org/agent/local_4/.claude/projects/c/4.jsonl")]
-    others = [tmp_path / name for name in (
+    ours = {str(tmp_path / name): origin for name, origin in (
+        (".claude/projects/a/1.jsonl", "human"),
+        ("logins/one/projects/a/2.jsonl", "automated"),
+        ("cowork/user/org/local_1/.claude/projects/b/3.jsonl", "human"),
+        ("cowork/user/org/local_1/.claude/projects/b/3/subagents/agent-4.jsonl", "automated"),
+        ("cowork/user/org/agent/local_5/.claude/projects/c/5.jsonl", "human"))}
+    others = [str(tmp_path / name) for name in (
+        "logins/one/history.jsonl",
         "cowork/user/org/local_1/audit.jsonl",
         "cowork/user/org/local_1/outputs/projects/data.jsonl",
-        "cowork/user/org/local_1/.claude/other/5.jsonl")]
-    for path in ours + others:
+        "cowork/user/org/local_1/.claude/other/6.jsonl")]
+    for path in map(Path, [*ours, *others]):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
-    assert sorted(extract.session_files()["claude"]) == sorted(map(str, ours))
+    found = extract.session_files()["claude"]
+    assert {path: extract._claude_origin(path, {}) for path in found} == ours and len(found) == len(ours)
+    assert extract._claude_origin(found[1], {"2": "human"}) == "human"      # Logpile's word comes first
+    monkeypatch.setattr(extract, "LOGINS", tmp_path / "none")
     monkeypatch.setattr(extract, "COWORK", tmp_path / "none")
-    assert extract.session_files()["claude"] == [str(ours[0])]
+    assert extract.session_files()["claude"] == list(ours)[:1]

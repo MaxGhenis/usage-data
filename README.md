@@ -175,11 +175,12 @@ content, no file paths, no project names.
 - **Coverage:** `~/.codex{,-2,-3,-4}/{sessions,archived_sessions}`, the same
   two folders anywhere under `~/.subfleet/lanes/codex-*`, OpenClaw codex
   homes, `~/.claude/projects` (including `subagents/` transcripts), the same
-  folder of each Claude Cowork session, and Antigravity's two folders above.
-  - Cowork, in the Claude desktop app, runs Claude Code. Each session has a
-    `.claude` folder of its own below
-    `~/Library/Application Support/Claude/local-agent-mode-sessions`. Its
-    requests count as Claude Code's. Its prompts aren't counted.
+  folder in Claude Code's other homes, and Antigravity's two folders above.
+  - Claude Code's other homes are `~/.subfleet/logins/*` and the `.claude`
+    folder of each Claude Cowork session, below
+    `~/Library/Application Support/Claude/local-agent-mode-sessions`. Cowork,
+    in the desktop app, runs Claude Code, so its requests count as Claude
+    Code's. Prompts typed there aren't counted.
   - The search under the lane homes skips folders named `node_modules`,
     `.git`, `plugins`, `skills`, `logs` and `tmp`. It doesn't look for more
     session folders inside one it has found, but it reads every session file
@@ -195,7 +196,8 @@ content, no file paths, no project names.
     from the desktop app or VS Code are human, and everything else is
     automated, the terminal included.
   - Claude Code: a subagent takes its parent session's class and is automated
-    if that is unknown too. Any other session is human.
+    if that is unknown too. Sessions in Subfleet's logins are automated, and
+    any other session is human.
   - Antigravity: by its folder, see above.
 
 ### Settled Codex history

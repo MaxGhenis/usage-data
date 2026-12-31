@@ -136,7 +136,9 @@ LANES = HOME / ".subfleet/lanes"
 CODEX_ROOTS += _lane_session_roots(LANES)
 
 CLAUDE_ROOT = HOME / ".claude" / "projects"
-# Claude Cowork, in the desktop app, runs Claude Code with a new home for each session.
+# Claude Code's other homes: one for each login that Subfleet runs agents with, and a new
+# one for each session of Claude Cowork, in the desktop app.
+LOGINS = HOME / ".subfleet/logins"
 COWORK = HOME / "Library/Application Support/Claude/local-agent-mode-sessions"
 
 # Token vectors are [fresh_input, cache_write_5m, cache_write_1h, cache_read, output]
@@ -1618,6 +1620,8 @@ def _claude_origin(path, origin_map):
     o = origin_map.get(stem)
     if o:
         return o
+    if LOGINS in Path(path).parents:
+        return "automated"
     # Subagent transcripts inherit the parent session's origin.
     parts = Path(path).parts
     if "subagents" in parts:
@@ -1888,9 +1892,9 @@ def _settled_key(stem, thread, meta):
 
 
 def _claude_roots():
-    """The folders with Claude Code's session files: its own and those of Cowork's sessions."""
-    homes = (Path(folder) for folder, _, _ in os.walk(COWORK) if os.path.basename(folder) == ".claude")
-    return [CLAUDE_ROOT, *(home / "projects" for home in homes)]
+    """The folders with Claude Code's session files: ~/.claude/projects and the same one in its other homes."""
+    cowork = (Path(folder) for folder, _, _ in os.walk(COWORK) if os.path.basename(folder) == ".claude")
+    return [CLAUDE_ROOT, *(home / "projects" for home in [*LOGINS.glob("*"), *cowork])]
 
 
 def session_files():

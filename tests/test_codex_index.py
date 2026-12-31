@@ -69,6 +69,7 @@ def place(tmp_path, monkeypatch):
     monkeypatch.setattr(extract, "CODEX_ROOTS", [tmp_path / "sessions"])
     monkeypatch.setattr(extract, "CLAUDE_ROOT", tmp_path / "none")
     monkeypatch.setattr(extract, "COWORK", tmp_path / "none")
+    monkeypatch.setattr(extract, "LOGINS", tmp_path / "none")
     monkeypatch.setattr(extract, "SEED_PATH", tmp_path / "none")
     monkeypatch.setattr(extract, "read_logpile", lambda query: [])     # without it, each read waits for Logpile
     here = Place()

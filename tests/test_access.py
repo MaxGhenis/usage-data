@@ -37,6 +37,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(extract, "CODEX_ROOTS", [tmp_path / "open/sessions", tmp_path / "closed/sessions"])
     monkeypatch.setattr(extract, "CLAUDE_ROOT", projects)
     monkeypatch.setattr(extract, "COWORK", tmp_path / "none")
+    monkeypatch.setattr(extract, "LOGINS", tmp_path / "none")
     monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "scan-cache.sqlite")
     monkeypatch.setattr(extract, "LOGPILE_DB", tmp_path / "none.db")
     monkeypatch.setattr(extract, "SEED_PATH", tmp_path / "none.json")
