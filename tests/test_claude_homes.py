@@ -126,11 +126,23 @@ def test_a_home_that_cannot_be_read_stops_nothing(homes, tmp_path):
             folder.chmod(0o700)
 
 
-def lines(**requests):
-    """A session's lines: {message: output tokens}. Each request has a model of its own."""
-    return "".join(json.dumps({"type": "assistant", "timestamp": "2026-05-25T12:00:00Z", "requestId": "r", "message": {
-        "id": message, "model": f"claude-{message}", "usage": {"output_tokens": output}}}) + "\n"
-        for message, output in requests.items())
+def lines(requests, day="2026-05-25"):
+    """A session's lines: {message: output tokens, or those of the request and of each call inside it}. Each message has a model of its own."""
+    return "".join(json.dumps({"type": "assistant", "timestamp": f"{day}T12:00:00Z", "requestId": "r", "message": {
+        "id": message, "model": f"claude-{message}", "usage": {"output_tokens": output, "iterations": [
+            {"type": "advisor_message", "model": f"claude-{message}-call{n}", "output_tokens": call}
+            for n, call in enumerate(calls)]}}}) + "\n"
+        for message, (output, *calls) in ((m, o if isinstance(o, tuple) else (o,)) for m, o in requests.items()))
+
+
+@pytest.fixture
+def ledger(tmp_path, monkeypatch):
+    """ledger(tokens) writes one that has May 25, 2026 only."""
+    monkeypatch.setattr(extract, "SEED_PATH", tmp_path / "ledger.json")
+    monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "cache.sqlite")
+    monkeypatch.setattr(extract, "read_logpile", lambda query: [])
+    return lambda tokens: extract.SEED_PATH.write_text(json.dumps(
+        {"daily": {"2026-05-25": {"claude-ledger": {"human": [0, 0, tokens, 0]}}}}))
 
 
 @pytest.mark.parametrize("main, cowork, counted", [
@@ -142,34 +154,40 @@ def lines(**requests):
     (dict(a=60), dict(a=60, b=50), dict(ledger=100, b=50)),     # in both homes, so the ledger has it
     (dict(a=130), dict(a=130, b=50), dict(a=130, b=50)),
     (dict(a=1), dict(a=130), dict(a=130)),                      # the placeholder in one, the final record in the other
+    (dict(a=(60, 5, 6)), dict(a=(60, 5, 6)), dict(ledger=100)),
+    (dict(a=(60, 5)), dict(a=(60, 5, 6)), {"ledger": 100, "a-call1": 6}),
+    (dict(a=60), dict(a=(60, 5, 6)), {"ledger": 100, "a-call0": 5, "a-call1": 6}),
+    (dict(a=(95, 5, 6)), dict(b=(50, 7)), {"a": 95, "a-call0": 5, "a-call1": 6, "b": 50, "b-call0": 7}),
 ])
-def test_the_ledger_is_compared_with_the_main_home_only(homes, tmp_path, monkeypatch, main, cowork, counted):
+def test_the_ledger_is_compared_with_the_main_home_only(homes, ledger, main, cowork, counted):
     """The ledger read no other home, so what only they have comes on top of either source."""
     paths = homes(".claude/projects/a/1.jsonl", "logins/one/projects/a/2.jsonl",
                   "app/cowork/user/org/local_1/.claude/projects/b/3.jsonl")
     for path, requests in zip(paths, (main, {}, cowork)):
-        Path(path).write_text(lines(**requests))
-    ledger = tmp_path / "ledger.json"
-    ledger.write_text(json.dumps({"daily": {"2026-05-25": {"ledger": {"human": [0, 0, 0, 100]}}}}))
-    monkeypatch.setattr(extract, "SEED_PATH", ledger)
-    monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "cache.sqlite")
-    monkeypatch.setattr(extract, "read_logpile", lambda query: [])
+        Path(path).write_text(lines(requests))
+    ledger(100)
     for _ in range(2):      # from the files, and then from the cache
         day = extract.extract_daily(1)["2026-05-25"]
         assert {model.removeprefix("claude-"): sum(v) for model, v in day["human"]["claude"].items()} == counted
         assert not day["automated"]["claude"]
 
 
-def test_a_long_prompt_in_another_home_keeps_its_surcharge_on_a_day_of_the_ledger(homes, tmp_path, monkeypatch):
+@pytest.mark.parametrize("day, first", [("2026-05-25", ["ledger"]), ("2026-07-13", list("sra"))])
+def test_models_come_in_the_order_of_the_files(homes, ledger, day, first):
+    """Their costs are added up in this order, and another one can change the last digit."""
+    main, cowork = homes(".claude/projects/a/1.jsonl", "app/cowork/user/org/local_1/.claude/projects/b/2.jsonl")
+    Path(main).write_text(lines(dict(s=1, r=1, a=1), day))
+    Path(cowork).write_text(lines({name: 1 for name in "qponmlkjihgfedcb"}, day))
+    ledger(100)
+    assert [model.removeprefix("claude-") for model in extract.extract_daily(1)[day]["human"]["claude"]] == [*first, *"qponmlkjihgfedcb"]
+
+
+def test_a_long_prompt_in_another_home_keeps_its_surcharge_on_a_day_of_the_ledger(homes, ledger):
     path, = homes("logins/one/projects/a/2.jsonl")
     Path(path).write_text(json.dumps({"type": "assistant", "timestamp": "2026-05-25T12:00:00Z", "requestId": "r", "message": {
         "id": "a", "model": "claude-haiku-5-5", "usage": {"input_tokens": 300_000}}}) + "\n")
-    monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "cache.sqlite")
-    monkeypatch.setattr(extract, "read_logpile", lambda query: [])
-    monkeypatch.setattr(extract, "SEED_PATH", tmp_path / "none")
     alone = extract.extract_daily(1).claude_surcharges["2026-05-25"]["automated"]["claude-haiku-5-5"]
-    monkeypatch.setattr(extract, "SEED_PATH", tmp_path / "ledger.json")
-    extract.SEED_PATH.write_text(json.dumps({"daily": {"2026-05-25": {"ledger": {"human": [0, 0, 400_000, 0]}}}}))
+    ledger(400_000)
     daily = extract.extract_daily(1)
     assert daily.claude_surcharges["2026-05-25"]["automated"]["claude-haiku-5-5"] == alone > 0
     assert [sum(v) for v in daily["2026-05-25"]["human"]["claude"].values()] == [400_000]

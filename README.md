@@ -125,8 +125,8 @@ content, no file paths, no project names.
     Haiku 5.5 costs five times as much for a request with more than 100,000
     input tokens, cached ones included, and each request is priced by its own
     size. Until March 13, 2026, Opus 4.6 also cost more for requests over
-    200,000 input tokens. That isn't counted here, because the history from
-    those months has no request sizes.
+    200,000 input tokens. That isn't counted here, because all its use up to
+    then comes from the Logpile ledger, which has no request sizes.
   - **Codex** requests are each priced by their UTC date and their size. The
     rates come from [OpenAI's pricing page](https://developers.openai.com/api/docs/pricing)
     and its [model pages](https://developers.openai.com/api/docs/models);

@@ -1984,29 +1984,27 @@ def _extract_daily(files, may_open, workers):
     for client, paths in closed.items():
         daily.accounting[client]["closedFiles"] = len(paths)
     picked = dedupe_claude_rows(claude_results, lambda p: _claude_origin(p, origin_map))
-    elsewhere = {key: picked.pop(key) for key in _only_in_other_homes(claude_results)}
     aggregate_claude(picked, daily)
-    _merge_seed(daily)
-    aggregate_claude(elsewhere, daily)
     conversations, unread = antigravity.read(con, files["antigravity"], may_open)
     antigravity.add(conversations, daily)
     daily.accounting["antigravity"] = {
         "closedFiles": sum(map(os.path.exists, set(files["antigravity"]) - may_open)), "unreadFiles": unread}
     con.close()
+    _merge_seed(daily, _only_in_other_homes(claude_results, picked))
     return daily
 
 
-def _only_in_other_homes(claude_results):
-    """The keys of the Claude rows that no file below CLAUDE_ROOT has. The ledger never knew them: it read that folder only."""
+def _only_in_other_homes(claude_results, picked):
+    """The requests in ``picked`` that no file below CLAUDE_ROOT has, in the same order."""
     main = os.path.join(CLAUDE_ROOT, "")
     keys = {row[0] for path, res in claude_results.items() if res and not path.startswith(main) for row in res["rows"]}
     for path, res in claude_results.items():
         if res and path.startswith(main):
             keys.difference_update(row[0] for row in res["rows"])
-    return keys
+    return {key: row for key, row in picked.items() if key in keys}
 
 
-def _merge_seed(daily):
+def _merge_seed(daily, elsewhere={}):
     """Fold in ledger-known Claude history where the ledger knows more.
 
     Arbitration is per DAY, wholesale: if the seed's (Logpile ledger's)
@@ -2017,8 +2015,11 @@ def _merge_seed(daily):
     model while the scan splits by per-message model — so per-model
     comparison would double-count the same tokens across model cells.
     Scan-won days keep usage the ledger excludes (private sessions).
-    ``daily`` must not hold the requests of Claude Code's other homes yet:
-    the ledger lacks them, so they come on top of whichever source wins.
+
+    ``elsewhere`` has the requests in ``daily`` that only Claude Code's other
+    homes have. The ledger read ~/.claude/projects only, and on 2027-01-01
+    none of these requests up to its last day was among those it has read. So
+    they don't count in the comparison, and come on top of the ledger's day.
     """
     if not SEED_PATH.exists():
         return
@@ -2026,6 +2027,9 @@ def _merge_seed(daily):
         seed = json.loads(SEED_PATH.read_text())
     except (OSError, json.JSONDecodeError):
         return
+    extra = defaultdict(dict)
+    for key, row in elsewhere.items():
+        extra[row[0]][key] = row
     for day, models in seed.get("daily", {}).items():
         seed_cells = {}  # (origin, model) -> [5]
         seed_total = 0
@@ -2039,6 +2043,7 @@ def _merge_seed(daily):
             for o in ("human", "automated")
             for v in daily[day][o]["claude"].values()
         ) if day in daily else 0
+        scanned_total -= sum(sum(v) for *_, v in extra[day].values())
         if seed_total > scanned_total:
             for o in ("human", "automated"):
                 daily[day][o]["claude"].clear()
@@ -2046,3 +2051,4 @@ def _merge_seed(daily):
             getattr(daily, "claude_surcharges", {}).pop(day, None)
             for (origin, model), v in seed_cells.items():
                 daily[day][origin]["claude"][model] = v
+            aggregate_claude(extra[day], daily)
