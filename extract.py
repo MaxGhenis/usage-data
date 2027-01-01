@@ -85,6 +85,7 @@ import traceback
 from collections import defaultdict
 from contextlib import closing, nullcontext
 from datetime import date, datetime, timezone
+from fnmatch import fnmatchcase
 from functools import cmp_to_key, lru_cache
 from multiprocessing.connection import wait
 from pathlib import Path
@@ -136,10 +137,10 @@ LANES = HOME / ".subfleet/lanes"
 CODEX_ROOTS += _lane_session_roots(LANES)
 
 CLAUDE_ROOT = HOME / ".claude" / "projects"
-# Claude Code's other homes: one for each login that Subfleet runs agents with, and a new
-# one for each session of Claude Cowork, in the desktop app.
-LOGINS = HOME / ".subfleet/logins"
-COWORK = HOME / "Library/Application Support/Claude/local-agent-mode-sessions"
+# Claude Code's other homes, below HOME: one for each login that Subfleet runs agents with,
+# and a new one for each session of Claude Cowork, in the desktop app.
+LOGINS = ".subfleet/logins"
+COWORK = "Library/Application Support/Claude/local-agent-mode-sessions"
 
 # Token vectors are [fresh_input, cache_write_5m, cache_write_1h, cache_read, output]
 N_FIELDS = 5
@@ -1630,7 +1631,7 @@ def _claude_origin(path, origin_map):
         if o:
             return o
         return "automated"
-    return "automated" if LOGINS in Path(path).parents else "human"
+    return "automated" if HOME / LOGINS in Path(path).parents else "human"
 
 
 # ─────────────────────────────────────────────────────────
@@ -1891,15 +1892,28 @@ def _settled_key(stem, thread, meta):
     return f"{thread}_{file}" if file and _UUID.fullmatch(file) else None
 
 
-def _claude_roots():
-    """The folders with Claude Code's session files: ~/.claude/projects and the same one in its other homes.
+def _folders(folder, layout):
+    """The folders at ``layout``, a list of names or patterns, below ``folder``.
 
-    One that is reached through a link is left out: access.py may know its files by their own path only.
+    None is reached through a link: access.py may know its files by their own path only.
+    A folder that can't be read, or goes meanwhile, has none.
     """
-    homes = ((LOGINS, "*/projects"), (COWORK, "*/*/local_*/.claude/projects"),
-             (COWORK, "*/*/agent/local_*/.claude/projects"))
-    return [CLAUDE_ROOT, *(root for base, layout in homes for root in base.glob(layout)
-                           if os.path.realpath(root) == os.path.join(os.path.realpath(base), root.relative_to(base)))]
+    if not layout:
+        return [folder]
+    try:
+        with os.scandir(folder) as entries:
+            inside = [entry.path for entry in entries
+                      if fnmatchcase(entry.name, layout[0]) and entry.is_dir(follow_symlinks=False)]
+    except OSError:
+        return []
+    return [found for each in inside for found in _folders(each, layout[1:])]
+
+
+def _claude_roots():
+    """The folders with Claude Code's session files: ~/.claude/projects and the same one in its other homes."""
+    layouts = (f"{LOGINS}/*/projects", f"{COWORK}/*/*/local_*/.claude/projects",
+               f"{COWORK}/*/*/agent/local_*/.claude/projects")
+    return [CLAUDE_ROOT, *(root for layout in layouts for root in _folders(HOME, layout.split("/")))]
 
 
 def session_files():
