@@ -1149,7 +1149,8 @@ def scan_claude_file(path: str):
                 usage = msg.get("usage") if isinstance(msg, dict) else None
                 if not usage or not isinstance(usage, dict):
                     continue
-                model = msg.get("model") or "(unknown)"
+                # Key, day and model are strings, even where a record is damaged: rows are compared.
+                model = _id_str(msg.get("model")) or "(unknown)"
                 if model == "<synthetic>":
                     continue
                 if usage.get("speed") == "fast":
@@ -1157,8 +1158,8 @@ def scan_claude_file(path: str):
                     model = f"{model}-fast"
                 mid = msg.get("id")
                 rid = obj.get("requestId")
-                key = f"{mid}:{rid}" if (mid and rid) else (obj.get("uuid") or f"{os.path.basename(path)}:{i}")
-                day = (obj.get("timestamp") or "")[:10]
+                key = f"{mid}:{rid}" if (mid and rid) else (_id_str(obj.get("uuid")) or f"{os.path.basename(path)}:{i}")
+                day = (_id_str(obj.get("timestamp")) or "")[:10]
                 rows.append((key, day, model, _claude_vector(usage)))
                 # The records of a message share its id even where one has no request id.
                 rows.extend(_claude_side_calls(mid or key, day, model, usage))
@@ -1304,7 +1305,8 @@ def _lost_rows(rows, last, last_version, version):
     rows carries its version: [key, day, model, vector, version].
 
     Only the key of a request with both ids is the same wherever its records
-    turn up. A record without one of them goes with its line.
+    turn up. A record without one of them goes with its line, and so does a
+    damaged one that an earlier scan gave a day or model that isn't a string.
     """
     def message(row):
         return str(row[0]).partition("#")[0].partition(":")[0]

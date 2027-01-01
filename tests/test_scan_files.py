@@ -181,20 +181,26 @@ def scan_too_much(factor):
 
 
 class Log:
-    """One session file. .has(*lines) overwrites it and returns the output tokens of each request after a refresh."""
+    """A session file. .has(*lines) overwrites it and returns the output tokens of each request after a refresh.
 
-    def __init__(self, folder):
-        self.path = folder / "a.jsonl"
+    The refresh reads every file in the folder, and its cache lasts as long as the test.
+    """
+
+    def __init__(self, folder, cache, name="a"):
+        self.cache, self.path = cache, folder / f"{name}.jsonl"
+
+    def next_to_it(self, name):
+        return Log(self.path.parent, self.cache, name)
 
     def has(self, *lines, scan_fn=extract.scan_claude_file, algo=3):
         self.path.write_text("".join(lines))
         return self.counts(scan_fn, algo)
 
     def counts(self, scan_fn=extract.scan_claude_file, algo=3):
-        files = [str(self.path)] if self.path.exists() else []
-        with closing(extract._cache_conn()) as con:
-            results = extract._scan_with_cache(con, "claudecode", files, scan_fn, 1, algo=algo, may_open=set(files))
-        self.rows = [tuple(row) for row in results[str(self.path)]["rows"]]
+        files = [str(path) for path in self.path.parent.glob("*.jsonl")]
+        results = extract._scan_with_cache(
+            self.cache, "claudecode", files, scan_fn, 1, algo=algo, may_open=set(files))
+        self.rows = [tuple(row) for row in results.get(str(self.path), {"rows": []})["rows"]]
         return counts(results)
 
     def has_only_its_own_rows(self):
@@ -207,9 +213,10 @@ def counts(results):
 
 @pytest.fixture
 def log(tmp_path, monkeypatch):
-    monkeypatch.setattr(extract, "CACHE_DB", tmp_path / "cache.sqlite")
+    monkeypatch.setattr(extract, "CACHE_DB", ":memory:")
     monkeypatch.setattr(extract, "_scan_files", lambda scan_fn, paths, workers: ((p, scan_fn(p)) for p in paths))
-    return Log(tmp_path)
+    with closing(extract._cache_conn()) as cache:
+        yield Log(tmp_path, cache)
 
 
 CALLS = {"msg_1#0": 5, "msg_1#1": 6}
@@ -273,45 +280,85 @@ def test_a_record_without_both_ids_goes_with_its_line(log, before, after):
     assert log.has_only_its_own_rows()
 
 
-@pytest.mark.parametrize("odd", [{"model": ["bad"]}, {"model": {"a": 1}}, {"model": 7}])
-@pytest.mark.parametrize("odd_first", [True, False])
-def test_a_damaged_record_is_not_kept(log, odd, odd_first):
-    """One that can't be counted would stop every later refresh, after its file was repaired too."""
-    line = json.loads(record(1))
-    line["message"].update(odd)
-    good, bad = record(30), json.dumps(line) + "\n"
-    log.has(*([bad, good] if odd_first else [good, bad]))
-    assert log.has(good) == {"msg_1:r": 30} and log.has_only_its_own_rows()
-    log.has(good, bad)
+def damaged(line, **fields):
+    """The line with other values for the record's fields, or its message's ``model``."""
+    line = json.loads(line)
+    (line["message"] if "model" in fields else line).update(fields)
+    return json.dumps(line) + "\n"
+
+
+ODD = [["bad"], {"a": 1}, 7, True, 1.5]
+DAMAGE = [{field: odd} for field in ("model", "timestamp") for odd in ODD]
+
+
+@pytest.mark.parametrize("damage", DAMAGE)
+@pytest.mark.parametrize("damaged_first", [True, False])
+def test_a_damaged_record_stops_no_refresh(log, damage, damaged_first):
+    good, bad = record(30), damaged(record(1), **damage)
+    assert log.has(bad) == {"msg_1:r": 1}
+    assert log.has(*([bad, good] if damaged_first else [good, bad])) == {"msg_1:r": 30}
+    assert log.has(good) == {"msg_1:r": 30}
     assert log.has(good, record(2, "msg_2")) == {"msg_1:r": 30, "msg_2:r": 2}
-    assert len(log.rows) == 2
+
+
+@pytest.mark.parametrize("uuid", ODD)
+def test_a_record_with_a_damaged_uuid_stops_no_refresh(log, uuid):
+    log.has(record(1, request=None, uuid="u"), record(2, request=None, uuid=uuid))
+    assert sum(log.counts().values()) == 3
+
+
+@pytest.mark.parametrize("damage", DAMAGE)
+def test_a_damaged_record_ties_with_a_kept_one_of_another_file(log, damage):
+    """The more complete record comes after the tie."""
+    b, c = log.next_to_it("b"), log.next_to_it("c")
+    c.has(record(30))
+    log.has(record(30), algo=2)
+    for lines in ([], [record(1)], []):
+        assert log.has(*lines) == {"msg_1:r": 30}
+    assert b.has(damaged(record(1), **damage)) == {"msg_1:r": 30}
+    assert log.counts() == {"msg_1:r": 30}
+
+
+def test_a_damaged_row_of_an_earlier_scan_goes_with_its_line(log):
+    def as_it_was(path):
+        return {"rows": [(key, day, ["bad"], vector) for key, day, _, vector in extract.scan_claude_file(path)["rows"]]}
+
+    log.has(record(1), scan_fn=as_it_was, algo=2)
+    assert log.has(record(2, "msg_2")) == {"msg_2:r": 2} and log.has_only_its_own_rows()
 
 
 RECORDS = st.builds(record, st.integers(0, 9), st.sampled_from(["msg_1", "msg_2", "msg_3"]), calls=st.booleans())
+RECORDS |= st.builds(lambda line, damage: damaged(line, **damage), RECORDS, st.sampled_from(DAMAGE))
+STEPS = st.tuples(st.sampled_from("abc"), st.lists(RECORDS, max_size=4), st.integers(0, 1), st.booleans())
 
 
 @settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
-@given(st.lists(st.tuples(st.lists(RECORDS, max_size=4), st.integers(0, 1), st.booleans()), min_size=1, max_size=7))
+@given(st.lists(STEPS, min_size=1, max_size=7))
 def test_a_request_counts_the_most_that_the_last_version_to_read_it_saw(log, history):
-    """Whatever a file held in turn, while the version of the scan went up now and then."""
-    log.path.unlink(missing_ok=True)
-    with closing(extract._cache_conn()) as con, con:
-        con.execute("DELETE FROM files")
-    version, seen = 1, {}       # {message: (the last version to read it, all that this one read of it)}
-    for lines, step, deleted in history:
+    """Whatever three files held in turn, while the version of the scan went up now and then."""
+    for path in log.path.parent.iterdir():
+        path.unlink()
+    log.cache.execute("DELETE FROM files")
+    version, seen, holds = 1, {}, {}    # seen: {(file, message): (the last version to read it there, all that it read)}
+    for name, lines, step, deleted in history:
         version += step
-        got = log.has(*lines, scan_fn=scan_too_much(10 - version), algo=version)
-        for line in lines:
-            message = json.loads(line)["message"]["id"]
-            last, read = seen.get(message, (version, []))
-            seen[message] = version, [*(read if last == version else []), line]
+        holds[name] = lines
+        changed = log.next_to_it(name)
+        got = changed.has(*lines, scan_fn=scan_too_much(10 - version), algo=version)
+        for file, held in holds.items():        # a new version reads every file again
+            for line in held:
+                at = file, json.loads(line)["message"]["id"]
+                last, read = seen.get(at, (version, []))
+                seen[at] = version, [*(read if last == version else []), line]
         expected = {}
-        for last, read in seen.values():
-            other = log.path.with_name(f"{last}.expected")
+        for number, (last, read) in enumerate(seen.values()):
+            other = log.path.with_name(f"{number}.expected")
             other.write_text("".join(read))
-            expected.update(counts({"": scan_too_much(10 - last)(str(other))}))
-        assert got == expected
-        assert len({repr(row) for row in log.rows}) <= sum(3 * len(read) for _, read in seen.values())
+            expected[number] = scan_too_much(10 - last)(str(other))
+        assert got == counts(expected)
+        assert len({repr(row) for row in changed.rows}) <= sum(
+            3 * len(read) for (file, _), (_, read) in seen.items() if file == name)
         if deleted:
-            log.path.unlink()
-            assert log.counts(algo=version) == expected
+            changed.path.unlink()
+            del holds[name]
+            assert log.counts(scan_too_much(10 - version), version) == got
