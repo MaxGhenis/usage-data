@@ -85,6 +85,7 @@ import traceback
 from collections import defaultdict
 from contextlib import closing, nullcontext
 from datetime import date, datetime, timezone
+from fnmatch import fnmatchcase
 from functools import cmp_to_key, lru_cache
 from multiprocessing.connection import wait
 from pathlib import Path
@@ -136,6 +137,10 @@ LANES = HOME / ".subfleet/lanes"
 CODEX_ROOTS += _lane_session_roots(LANES)
 
 CLAUDE_ROOT = HOME / ".claude" / "projects"
+# Claude Code's other homes, below HOME: one for each login that Subfleet runs agents with,
+# and a new one for each session of Claude Cowork, in the desktop app.
+LOGINS = ".subfleet/logins"
+COWORK = "Library/Application Support/Claude/local-agent-mode-sessions"
 
 # Token vectors are [fresh_input, cache_write_5m, cache_write_1h, cache_read, output]
 N_FIELDS = 5
@@ -1212,13 +1217,15 @@ def _cache_conn():
 
 
 def _list_files(roots):
+    """Every session file below ``roots``, without links: access.py may know a file by its own path only."""
     out = []
     for root in roots:
-        if root.is_dir():
+        if os.path.isdir(root):     # on Python 3.9, Path.is_dir() raises where it may not look
             for dirpath, _dn, filenames in os.walk(root):
                 for fn in filenames:
-                    if fn.endswith(".jsonl"):
-                        out.append(os.path.join(dirpath, fn))
+                    path = os.path.join(dirpath, fn)
+                    if fn.endswith(".jsonl") and not os.path.islink(path):
+                        out.append(path)
     return out
 
 
@@ -1624,7 +1631,7 @@ def _claude_origin(path, origin_map):
         if o:
             return o
         return "automated"
-    return "human"
+    return "automated" if HOME / LOGINS in Path(path).parents else "human"
 
 
 # ─────────────────────────────────────────────────────────
@@ -1885,9 +1892,33 @@ def _settled_key(stem, thread, meta):
     return f"{thread}_{file}" if file and _UUID.fullmatch(file) else None
 
 
+def _folders(folder, layout):
+    """The folders at ``layout``, a list of names or patterns, below ``folder``.
+
+    None is reached through a link: access.py may know its files by their own path only.
+    A folder that can't be read, or goes meanwhile, has none.
+    """
+    if not layout:
+        return [folder]
+    try:
+        with os.scandir(folder) as entries:
+            inside = [entry.path for entry in entries
+                      if fnmatchcase(entry.name, layout[0]) and entry.is_dir(follow_symlinks=False)]
+    except OSError:
+        return []
+    return [found for each in inside for found in _folders(each, layout[1:])]
+
+
+def _claude_roots():
+    """The folders with Claude Code's session files: ~/.claude/projects and the same one in its other homes."""
+    layouts = (f"{LOGINS}/*/projects", f"{COWORK}/*/*/local_*/.claude/projects",
+               f"{COWORK}/*/*/agent/local_*/.claude/projects")
+    return [CLAUDE_ROOT, *(root for layout in layouts for root in _folders(HOME, layout.split("/")))]
+
+
 def session_files():
     """{client: paths} of every session file that holds usage."""
-    return {"codex": _list_files(CODEX_ROOTS), "claude": _list_files([CLAUDE_ROOT]),
+    return {"codex": _list_files(CODEX_ROOTS), "claude": _list_files(_claude_roots()),
             "antigravity": antigravity.files()}
 
 
