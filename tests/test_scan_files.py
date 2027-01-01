@@ -8,6 +8,7 @@ import sqlite3
 import time
 from contextlib import closing
 from multiprocessing.connection import Connection
+from pathlib import Path
 
 import pytest
 from hypothesis import HealthCheck, given, settings, strategies as st
@@ -339,7 +340,7 @@ def test_a_damaged_record_ties_with_a_kept_one_of_another_file(log, damage):
 
 def test_a_damaged_row_of_an_earlier_scan_goes_with_its_line(log):
     def as_it_was(path):
-        return {"rows": [(key, day, ["bad"], vector) for key, day, _, vector in extract.scan_claude_file(path)["rows"]]}
+        return {"rows": [(key, day, 7, vector) for key, day, _, vector in extract.scan_claude_file(path)["rows"]]}
 
     log.has(record(1), scan_fn=as_it_was, algo=2)
     assert log.has(record(2, "msg_2")) == {"msg_2:r": 2} and log.has_only_its_own_rows()
@@ -372,7 +373,7 @@ def test_a_request_counts_the_most_that_the_last_version_to_read_it_saw(log, his
         for number, (last, read) in enumerate(seen.values()):
             other = log.path.with_name(f"{number}.expected")
             other.write_text("".join(read))
-            expected[number] = scan_too_much(10 - last)(str(other))
+            expected[str(other)] = scan_too_much(10 - last)(str(other))
         assert got == counts(expected)
         assert len({repr(row) for row in changed.rows}) <= sum(
             3 * len(read) for (file, _), (_, read) in seen.items() if file == name)
@@ -380,3 +381,46 @@ def test_a_request_counts_the_most_that_the_last_version_to_read_it_saw(log, his
             changed.path.unlink()
             del holds[name]
             assert log.counts(scan_too_much(10 - version), version) == got
+
+
+def plainly_deduped(results, origin_for_path):
+    """What dedupe_claude_rows() returns, without the packing, and the keys that no file below CLAUDE_ROOT has."""
+    picked, vectors, main = {}, {}, set()
+    for path in sorted(results):
+        for key, day, model, v, *_ in results[path].get("rows", []):
+            row, cur = (day, origin_for_path(path), model, v), picked.get(key)
+            if cur is not None and v != cur[3]:
+                vectors[key] = extract._most_complete(vectors.get(key, cur[3]), v)
+            if cur is None or extract._snapshot_rank(*row) > extract._snapshot_rank(*cur):
+                picked[key] = row
+            if path.startswith("/main/"):
+                main.add(key)
+    return [(key, (*row[:3], vectors.get(key, row[3]))) for key, row in picked.items()], picked.keys() - main
+
+
+COUNTS = st.integers(0, 3) | st.sampled_from([2**31, 2**63, 10**30])
+ROWS = st.lists(st.tuples(st.sampled_from(["m:r", "m#0", "n:r", "u"]), st.sampled_from(["2026-12-22", "2026-12-23", ""]),
+                          st.sampled_from(["claude-a", "claude-b"]), st.lists(COUNTS, min_size=5, max_size=5)), max_size=6)
+
+
+@settings(max_examples=300, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(st.dictionaries(st.sampled_from(["/a/1", "/main/2", "/main/3", "/z/4"]), st.builds(lambda rows: {"rows": rows}, ROWS) | st.just({})))
+def test_packed_requests_are_the_same_in_the_same_order(monkeypatch, results):
+    monkeypatch.setattr(extract, "CLAUDE_ROOT", Path("/main"))
+    origin = {"/a/1": "automated", "/main/2": "human", "/main/3": "automated", "/z/4": "human"}.get
+    plain, elsewhere = plainly_deduped(results, origin)
+    packed = extract.dedupe_claude_rows(results, origin)
+    assert list(packed.items()) == plain and len(packed) == len(plain)
+    assert list(packed.only_in_other_homes().items()) == [(key, row) for key, row in plain if key in elsewhere]
+
+
+def test_claudes_results_stay_in_the_cache_until_they_are_asked_for(log):
+    """All at once, they took 10 GB of memory."""
+    log.has(record(1))
+    log.next_to_it("b").has(record(2, "msg_2"))
+    asked, files = [], [str(path) for path in log.path.parent.glob("*.jsonl")]
+    log.cache.set_trace_callback(asked.append)
+    results = extract._scan_with_cache(log.cache, "claudecode", files, extract.scan_claude_file, 1, algo=3, may_open=set(files))
+    assert sorted(results) == sorted(files) and len(results) == 2 and "gone" not in results
+    assert not [query for query in asked if query.startswith("SELECT result") and "gone" not in query]
+    assert results[files[0]]["rows"] and [query for query in asked if query.startswith("SELECT result") and files[0] in query]

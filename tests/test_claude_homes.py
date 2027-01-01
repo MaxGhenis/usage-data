@@ -1,7 +1,8 @@
 """The folders in which extract.py looks for Claude Code's session files."""
 
 import json
-from contextlib import closing
+import sqlite3
+from contextlib import closing, suppress
 from pathlib import Path
 
 import pytest
@@ -185,6 +186,29 @@ def test_an_empty_result_in_the_cache_stops_no_refresh(homes, ledger):
                           [(str(path),) for path in gone])
     day = extract.extract_daily(1)["2026-05-25"]["human"]["claude"]
     assert {model: sum(v) for model, v in day.items()} == {"claude-ledger": 100, "claude-b": 50}
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+def test_another_refresh_in_between_changes_nothing(homes, ledger, monkeypatch, journal):
+    """It finds the request in both homes, after this one has read the main home's file without it."""
+    paths = homes(".claude/projects/a/1.jsonl", "app/cowork/user/org/local_1/.claude/projects/b/2.jsonl")
+    ledger(100)
+    with closing(extract._cache_conn()) as cache:
+        cache.execute(f"PRAGMA journal_mode = {journal}")
+    origin, tried = extract._claude_origin, []
+
+    def meanwhile(path, known):
+        if not tried:
+            tried.append(path)
+            row = json.dumps({"rows": [["a:r", "2026-05-25", "claude-a", [0, 0, 0, 0, 100]]]})
+            with closing(sqlite3.connect(extract.CACHE_DB, timeout=0)) as other, suppress(sqlite3.OperationalError):    # locked
+                other.executemany("UPDATE files SET result = ? WHERE path = ?", [(row, path) for path in paths])
+                other.commit()
+        return origin(path, known)
+
+    monkeypatch.setattr(extract, "_claude_origin", meanwhile)
+    day = extract.extract_daily(1)["2026-05-25"]["human"]["claude"]
+    assert {model: sum(v) for model, v in day.items()} == {"claude-ledger": 100} and tried == paths[:1]
 
 
 @pytest.mark.parametrize("day, first", [("2026-05-25", ["ledger"]), ("2026-07-13", list("sra"))])
