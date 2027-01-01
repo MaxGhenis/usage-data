@@ -423,6 +423,10 @@ def _id_str(value) -> str | None:
     return None
 
 
+def _text(value) -> str:
+    return value if isinstance(value, str) else ""
+
+
 def _int_or_none(value) -> int | None:
     return value if isinstance(value, int) else None
 
@@ -1149,8 +1153,8 @@ def scan_claude_file(path: str):
                 usage = msg.get("usage") if isinstance(msg, dict) else None
                 if not usage or not isinstance(usage, dict):
                     continue
-                # Key, day and model are strings, even where a record is damaged: rows are compared.
-                model = _id_str(msg.get("model")) or "(unknown)"
+                # Key, day and model are strings, because rows are compared. Anything else counts as missing.
+                model = _text(msg.get("model")) or "(unknown)"
                 if model == "<synthetic>":
                     continue
                 if usage.get("speed") == "fast":
@@ -1158,8 +1162,8 @@ def scan_claude_file(path: str):
                     model = f"{model}-fast"
                 mid = msg.get("id")
                 rid = obj.get("requestId")
-                key = f"{mid}:{rid}" if (mid and rid) else (_id_str(obj.get("uuid")) or f"{os.path.basename(path)}:{i}")
-                day = (_id_str(obj.get("timestamp")) or "")[:10]
+                key = f"{mid}:{rid}" if (mid and rid) else (_text(obj.get("uuid")) or f"{os.path.basename(path)}:{i}")
+                day = _text(obj.get("timestamp"))[:10]
                 rows.append((key, day, model, _claude_vector(usage)))
                 # The records of a message share its id even where one has no request id.
                 rows.extend(_claude_side_calls(mid or key, day, model, usage))

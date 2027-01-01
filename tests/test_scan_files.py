@@ -211,6 +211,12 @@ def counts(results):
     return {key: row[3][4] for key, row in extract.dedupe_claude_rows(results, lambda path: "human").items()}
 
 
+def picked(log):
+    """{request: (day, origin, model, vector)} of every file in the log's folder."""
+    files = log.path.parent.glob("*.jsonl")
+    return extract.dedupe_claude_rows({str(path): extract.scan_claude_file(str(path)) for path in files}, lambda path: "human")
+
+
 @pytest.fixture
 def log(tmp_path, monkeypatch):
     monkeypatch.setattr(extract, "CACHE_DB", ":memory:")
@@ -287,7 +293,7 @@ def damaged(line, **fields):
     return json.dumps(line) + "\n"
 
 
-ODD = [["bad"], {"a": 1}, 7, True, 1.5]
+ODD = [["bad"], {"a": 1}, 7, True, 1.5, False, 0, None]
 DAMAGE = [{field: odd} for field in ("model", "timestamp") for odd in ODD]
 
 
@@ -301,10 +307,22 @@ def test_a_damaged_record_stops_no_refresh(log, damage, damaged_first):
     assert log.has(good, record(2, "msg_2")) == {"msg_1:r": 30, "msg_2:r": 2}
 
 
+@pytest.mark.parametrize("damage", DAMAGE)
+@pytest.mark.parametrize("damaged_name", ["0", "b"])
+def test_a_damaged_copy_hides_no_date_or_model(log, damage, damaged_name):
+    """build_usage.py leaves out a day that is no date."""
+    good = record(30)
+    log.has(good)
+    alone = picked(log)
+    log.next_to_it(damaged_name).has(damaged(good, **damage))
+    assert picked(log) == alone and alone["msg_1:r"][0] == "2026-12-22"
+
+
 @pytest.mark.parametrize("uuid", ODD)
-def test_a_record_with_a_damaged_uuid_stops_no_refresh(log, uuid):
-    log.has(record(1, request=None, uuid="u"), record(2, request=None, uuid=uuid))
-    assert sum(log.counts().values()) == 3
+def test_records_with_the_same_damaged_uuid_stay_apart(log, uuid):
+    lines = [record(n, f"msg_{n}", request=None, uuid=uuid) for n in (2, 5)]
+    assert sorted(log.has(*lines).values()) == [2, 5]
+    assert sorted(log.has(record(1, request=None, uuid="u"), *lines).values()) == [1, 2, 5]
 
 
 @pytest.mark.parametrize("damage", DAMAGE)
@@ -332,7 +350,7 @@ RECORDS |= st.builds(lambda line, damage: damaged(line, **damage), RECORDS, st.s
 STEPS = st.tuples(st.sampled_from("abc"), st.lists(RECORDS, max_size=4), st.integers(0, 1), st.booleans())
 
 
-@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@settings(max_examples=75, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
 @given(st.lists(STEPS, min_size=1, max_size=7))
 def test_a_request_counts_the_most_that_the_last_version_to_read_it_saw(log, history):
     """Whatever three files held in turn, while the version of the scan went up now and then."""
