@@ -428,6 +428,10 @@ def _id_str(value) -> str | None:
     return None
 
 
+def _text(value) -> str:
+    return value if isinstance(value, str) else ""
+
+
 def _int_or_none(value) -> int | None:
     return value if isinstance(value, int) else None
 
@@ -1154,7 +1158,8 @@ def scan_claude_file(path: str):
                 usage = msg.get("usage") if isinstance(msg, dict) else None
                 if not usage or not isinstance(usage, dict):
                     continue
-                model = msg.get("model") or "(unknown)"
+                # Key, day and model are strings, because rows are compared. Anything else counts as missing.
+                model = _text(msg.get("model")) or "(unknown)"
                 if model == "<synthetic>":
                     continue
                 if usage.get("speed") == "fast":
@@ -1162,8 +1167,8 @@ def scan_claude_file(path: str):
                     model = f"{model}-fast"
                 mid = msg.get("id")
                 rid = obj.get("requestId")
-                key = f"{mid}:{rid}" if (mid and rid) else (obj.get("uuid") or f"{os.path.basename(path)}:{i}")
-                day = (obj.get("timestamp") or "")[:10]
+                key = f"{mid}:{rid}" if (mid and rid) else (_text(obj.get("uuid")) or f"{os.path.basename(path)}:{i}")
+                day = _text(obj.get("timestamp"))[:10]
                 rows.append((key, day, model, _claude_vector(usage)))
                 # The records of a message share its id even where one has no request id.
                 rows.extend(_claude_side_calls(mid or key, day, model, usage))
@@ -1297,13 +1302,43 @@ def _scan_files(scan_fn, paths, workers, size=16):
             process.join()
 
 
+_REQUEST_KEY = re.compile(r"[^:#]+(?<!\.jsonl):[^:#]+")      # message:request, and not a uuid or file:line
+
+
+def _lost_rows(rows, last, last_version, version):
+    """The rows of ``last``, a Claude file's earlier result, that its new ``rows`` don't make up for.
+
+    A log only grows, unless something replaces it: when a session sits in two
+    project folders, one copy can be overwritten with the other, and what only
+    this copy had is gone. Those requests were made and billed. A request
+    counts as the last version of the scan that read it understood it, with
+    the most that its records showed (dedupe_claude_rows). So each of these
+    rows carries its version: [key, day, model, vector, version].
+
+    Only the key of a request with both ids is the same wherever its records
+    turn up. A record without one of them goes with its line, and so does a
+    damaged one that an earlier scan gave a day or model that isn't a string.
+    """
+    def message(row):
+        return str(row[0]).partition("#")[0].partition(":")[0]
+
+    old = [[*row[:4], row[4] if len(row) > 4 else last_version] for row in last.get("rows", [])
+           if all(isinstance(field, str) for field in row[:3])]
+    requests = {message(row) for row in old if _REQUEST_KEY.fullmatch(row[0])}
+    here = {repr([*row]) for row in rows}
+    read = {message(row) for row in rows}
+    return [row for row in old if message(row) in requests
+            and (repr(row[:4]) not in here if row[4] == version else message(row) not in read)]
+
+
 def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open, closed=None):
     """Return {path: result} for all files, using and refreshing the cache.
 
     A cache row hits only when size, mtime, AND algo version all match, so
     accounting-rule changes rescan every still-present file. Rotated files
     keep serving whatever algo version they were last scanned with (best
-    available — their bytes are gone).
+    available — their bytes are gone). So do the requests that a Claude file
+    has lost since its last scan (_lost_rows).
 
     ``may_open`` holds the paths that access.py lets us open. Any other file
     keeps its last result, if there is one, and once it has changed it's
@@ -1347,6 +1382,8 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open
                 if res is None:
                     on_disk.discard(p)      # it can't be read, so its last result stays
                 else:
+                    if client == "claudecode" and p in cached:
+                        res["rows"] += _lost_rows(res["rows"], json.loads(cached[p][2]), cached[p][3], algo)
                     results[p] = res
                     con.execute(
                         "INSERT OR REPLACE INTO files "
@@ -1683,7 +1720,7 @@ def dedupe_claude_rows(claude_results, origin_for_path):
         if not res:
             continue
         origin = origin_for_path(path)
-        for key, day, model, v in res.get("rows", []):
+        for key, day, model, v, *_ in res.get("rows", []):
             row = (day, origin, model, v)
             cur = picked.get(key)
             if cur is not None and v != cur[3]:
