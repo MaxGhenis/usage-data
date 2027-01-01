@@ -139,7 +139,10 @@ content, no file paths, no project names.
   results.
   For days whose transcripts rotated before the cache existed,
   `claude_history_seed.json` carries the Logpile ledger's deduplicated daily
-  totals; per day, whichever source knows more tokens wins wholesale.
+  totals; per day, whichever source knows more tokens wins wholesale. The
+  ledger read `~/.claude/projects` only. So it's compared with the requests
+  found there, and those found only in Claude Code's other homes (see
+  *Coverage* below) are added to the day of either source.
 - **Codex runs whose session files are gone.** Codex keeps one number per thread
   in its own index (`state_5.sqlite`), all input plus output, and keeps it when
   the session file is deleted. `codex_index.py` turns those numbers into

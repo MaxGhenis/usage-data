@@ -1983,17 +1983,27 @@ def _extract_daily(files, may_open, workers):
     )
     for client, paths in closed.items():
         daily.accounting[client]["closedFiles"] = len(paths)
-    aggregate_claude(
-        dedupe_claude_rows(claude_results, lambda p: _claude_origin(p, origin_map)),
-        daily,
-    )
+    picked = dedupe_claude_rows(claude_results, lambda p: _claude_origin(p, origin_map))
+    elsewhere = {key: picked.pop(key) for key in _only_in_other_homes(claude_results)}
+    aggregate_claude(picked, daily)
+    _merge_seed(daily)
+    aggregate_claude(elsewhere, daily)
     conversations, unread = antigravity.read(con, files["antigravity"], may_open)
     antigravity.add(conversations, daily)
     daily.accounting["antigravity"] = {
         "closedFiles": sum(map(os.path.exists, set(files["antigravity"]) - may_open)), "unreadFiles": unread}
     con.close()
-    _merge_seed(daily)
     return daily
+
+
+def _only_in_other_homes(claude_results):
+    """The keys of the Claude rows that no file below CLAUDE_ROOT has. The ledger never knew them: it read that folder only."""
+    main = os.path.join(CLAUDE_ROOT, "")
+    keys = {row[0] for path, res in claude_results.items() if res and not path.startswith(main) for row in res["rows"]}
+    for path, res in claude_results.items():
+        if res and path.startswith(main):
+            keys.difference_update(row[0] for row in res["rows"])
+    return keys
 
 
 def _merge_seed(daily):
@@ -2007,6 +2017,8 @@ def _merge_seed(daily):
     model while the scan splits by per-message model — so per-model
     comparison would double-count the same tokens across model cells.
     Scan-won days keep usage the ledger excludes (private sessions).
+    ``daily`` must not hold the requests of Claude Code's other homes yet:
+    the ledger lacks them, so they come on top of whichever source wins.
     """
     if not SEED_PATH.exists():
         return
