@@ -181,8 +181,9 @@ content, no file paths, no project names.
     `~/Library/Application Support/Claude/local-agent-mode-sessions`. Cowork,
     in the desktop app, runs Claude Code, so its requests count as Claude
     Code's. The count of prompts doesn't look in these homes.
-  - For Codex and Claude Code, tokens are read from no session file that is a
-    link, and from no other home that a link leads to.
+  - For Codex and Claude Code, the token count skips session files that are
+    symbolic links. The search for Claude Code's other homes follows no
+    symbolic link.
   - The search under the lane homes skips folders named `node_modules`,
     `.git`, `plugins`, `skills`, `logs` and `tmp`. It doesn't look for more
     session folders inside one it has found, but it reads every session file
