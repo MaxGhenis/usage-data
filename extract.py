@@ -76,6 +76,7 @@ from __future__ import annotations
 import glob
 import hashlib
 import json
+import marshal
 import multiprocessing
 import os
 import re
@@ -83,6 +84,7 @@ import sqlite3
 import time
 import traceback
 from collections import defaultdict
+from collections.abc import Mapping
 from contextlib import closing, nullcontext
 from datetime import date, datetime, timezone
 from fnmatch import fnmatchcase
@@ -1331,8 +1333,31 @@ def _lost_rows(rows, last, last_version, version):
             and (repr(row[:4]) not in here if row[4] == version else message(row) not in read)]
 
 
+class _Results(Mapping):
+    """{path: result} of a client. Each result is read from the cache when it's asked for."""
+
+    def __init__(self, con, client):
+        self._con, self._client = con, client
+
+    def __len__(self):
+        return self._con.execute("SELECT COUNT(*) FROM files WHERE client = ?", (self._client,)).fetchone()[0]
+
+    def __iter__(self):
+        return iter([path for path, in self._con.execute("SELECT path FROM files WHERE client = ?", (self._client,))])
+
+    def __getitem__(self, path):
+        found = self._con.execute(
+            "SELECT result, algo, present FROM files WHERE path = ? AND client = ?", (path, self._client)).fetchone()
+        if not found:
+            raise KeyError(path)
+        return {**json.loads(found[0]), "_cache": {"algo": found[1], "present": bool(found[2])}}
+
+
 def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open, closed=None):
     """Return {path: result} for all files, using and refreshing the cache.
+
+    Claude's results stay in the cache until they're asked for (_Results). All
+    at once, they took 10 GB of memory on 2027-01-01.
 
     A cache row hits only when size, mtime, AND algo version all match, so
     accounting-rule changes rescan every still-present file. Rotated files
@@ -1345,14 +1370,15 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open
     treated like a rotated one. ``closed``, a set, collects those on disk.
     """
     cached = {
-        p: (sz, mt, res, a)
-        for p, sz, mt, res, a in con.execute(
-            "SELECT path, size, mtime, result, algo FROM files WHERE client = ?",
+        p: (sz, mt, a)
+        for p, sz, mt, a in con.execute(
+            "SELECT path, size, mtime, algo FROM files WHERE client = ?",
             (client,),
         )
     }
     todo = []
-    results = {}
+    stored = _Results(con, client)
+    results = {}        # None: as stored
     on_disk = set(files)
     for p in files:
         try:
@@ -1367,10 +1393,9 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open
             hit
             and hit[0] == st.st_size
             and abs(hit[1] - st.st_mtime) < 1e-6
-            and hit[3] == algo
+            and hit[2] == algo
         ):
-            results[p] = json.loads(hit[2])
-            results[p]["_cache"] = {"algo": hit[3], "present": True}
+            results[p] = None
         elif p in may_open:
             todo.append((p, st.st_size, st.st_mtime))
         else:
@@ -1383,8 +1408,8 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open
                     on_disk.discard(p)      # it can't be read, so its last result stays
                 else:
                     if client == "claudecode" and p in cached:
-                        res["rows"] += _lost_rows(res["rows"], json.loads(cached[p][2]), cached[p][3], algo)
-                    results[p] = res
+                        res["rows"] += _lost_rows(res["rows"], stored[p], cached[p][2], algo)
+                    results[p] = res if client == "codex" else None     # a Codex result has more than is stored
                     con.execute(
                         "INSERT OR REPLACE INTO files "
                         "(path, stem, client, size, mtime, present, result, algo) "
@@ -1399,16 +1424,14 @@ def _scan_with_cache(con, client, files, scan_fn, workers=8, algo=1, *, may_open
         con.commit()
 
     # Rotated/archived files: keep cached results, marked absent.
-    for p, (sz, mt, res, a) in cached.items():
-        if p not in on_disk and p not in results:
-            results[p] = json.loads(res)
-            results[p]["_cache"] = {"algo": a, "present": False}
     con.executemany(
         "UPDATE files SET present = ? WHERE path = ?",
         [(1 if p in on_disk else 0, p) for p in cached],
     )
     con.commit()
-    return results
+    if client == "claudecode":
+        return stored
+    return {p: results.get(p) or stored[p] for p in dict.fromkeys([*results, *cached])}
 
 
 # ─────────────────────────────────────────────────────────
@@ -1704,6 +1727,64 @@ def _most_complete(a, b):
     return [max(a[0], b[0]), *writes, max(a[3], b[3]), max(a[4], b[4])]
 
 
+class _Requests(Mapping):
+    """{key: (day, origin, model, vector)}, packed: there were 6.8 million on 2027-01-01.
+
+    What is packed is the number of the kind (day, origin and model), the
+    vector of the most complete record, and, if that's more, the most that the
+    records show.
+    """
+
+    def __init__(self):
+        self._packed, self._numbers, self._kinds = {}, {}, []
+        self._elsewhere = set()     # keys that no file below CLAUDE_ROOT has
+
+    def __len__(self):
+        return len(self._packed)
+
+    def __iter__(self):
+        return iter(self._packed)
+
+    def __getitem__(self, key):
+        number, *v = marshal.loads(self._packed[key])
+        return (*self._kinds[number], v[N_FIELDS:] or v)
+
+    def add(self, rows, origin, in_main_home):
+        """Count the rows of one file."""
+        packed, numbers, elsewhere = self._packed, self._numbers, self._elsewhere
+        for key, day, model, v, *_ in rows:
+            kind = day, origin, model
+            number = numbers.get(kind)
+            if number is None:
+                number = numbers[kind] = len(numbers)
+                self._kinds.append(kind)
+            new, old = marshal.dumps((number, *v), 2), packed.get(key)
+            if old is None:
+                packed[key] = new
+                if not in_main_home:
+                    elsewhere.add(key)
+                continue
+            if in_main_home:
+                elsewhere.discard(key)
+            if new != old:
+                packed[key] = self._merged(old, number, v)
+
+    def _merged(self, old, number, v):
+        cur_number, *cur = marshal.loads(old)
+        cur, most = cur[:N_FIELDS], cur[N_FIELDS:] or cur
+        if v != cur:
+            most = _most_complete(most, v)
+        day, origin, model = self._kinds[number]
+        cur_day, cur_origin, cur_model = self._kinds[cur_number]
+        if _snapshot_rank(day, origin, model, v) > _snapshot_rank(cur_day, cur_origin, cur_model, cur):
+            cur_number, cur = number, v
+        return marshal.dumps((cur_number, *cur, *(most if most != cur else ())), 2)
+
+    def only_in_other_homes(self):
+        """The requests that no file below CLAUDE_ROOT has, in the same order."""
+        return {key: self[key] for key in self if key in self._elsewhere}
+
+
 def dedupe_claude_rows(claude_results, origin_for_path):
     """Global dedup of scanned Claude rows: one record per request.
 
@@ -1714,21 +1795,11 @@ def dedupe_claude_rows(claude_results, origin_for_path):
     resume copy over the billed record whenever the copy's file sorted
     later (July 2026: -$40 at list prices).
     """
-    picked, vectors = {}, {}     # vectors: only for requests whose records differ
+    picked, main = _Requests(), os.path.join(CLAUDE_ROOT, "")
     for path in sorted(claude_results):
         res = claude_results[path]
-        if not res:
-            continue
-        origin = origin_for_path(path)
-        for key, day, model, v, *_ in res.get("rows", []):
-            row = (day, origin, model, v)
-            cur = picked.get(key)
-            if cur is not None and v != cur[3]:
-                vectors[key] = _most_complete(vectors.get(key, cur[3]), v)
-            if cur is None or _snapshot_rank(*row) > _snapshot_rank(*cur):
-                picked[key] = row
-    for key, v in vectors.items():
-        picked[key] = (*picked[key][:3], v)
+        if res:
+            picked.add(res.get("rows", []), origin_for_path(path), path.startswith(main))
     return picked
 
 
@@ -1977,6 +2048,7 @@ def _extract_daily(files, may_open, workers):
     )
     codex_results, settled = _add_codex_history(codex_results, daily)
     aggregate_codex(codex_results, daily, origin_map, _load_codex_index(settled))
+    del codex_results       # Claude's requests need the memory
     claude_results = _scan_with_cache(
         con, "claudecode", files["claude"], scan_claude_file, workers,
         algo=CLAUDE_SCAN_ALGO, may_open=may_open, closed=closed["claude"],
@@ -1990,18 +2062,8 @@ def _extract_daily(files, may_open, workers):
     daily.accounting["antigravity"] = {
         "closedFiles": sum(map(os.path.exists, set(files["antigravity"]) - may_open)), "unreadFiles": unread}
     con.close()
-    _merge_seed(daily, _only_in_other_homes(claude_results, picked))
+    _merge_seed(daily, picked.only_in_other_homes())
     return daily
-
-
-def _only_in_other_homes(claude_results, picked):
-    """The requests in ``picked`` that no file below CLAUDE_ROOT has, in the same order."""
-    main = os.path.join(CLAUDE_ROOT, "")
-    keys = {row[0] for path, res in claude_results.items() if res and not path.startswith(main) for row in res.get("rows", [])}
-    for path, res in claude_results.items():
-        if res and path.startswith(main):
-            keys.difference_update(row[0] for row in res.get("rows", []))
-    return {key: row for key, row in picked.items() if key in keys}
 
 
 def _merge_seed(daily, elsewhere={}):
