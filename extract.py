@@ -1997,10 +1997,10 @@ def _extract_daily(files, may_open, workers):
 def _only_in_other_homes(claude_results, picked):
     """The requests in ``picked`` that no file below CLAUDE_ROOT has, in the same order."""
     main = os.path.join(CLAUDE_ROOT, "")
-    keys = {row[0] for path, res in claude_results.items() if res and not path.startswith(main) for row in res["rows"]}
+    keys = {row[0] for path, res in claude_results.items() if res and not path.startswith(main) for row in res.get("rows", [])}
     for path, res in claude_results.items():
         if res and path.startswith(main):
-            keys.difference_update(row[0] for row in res["rows"])
+            keys.difference_update(row[0] for row in res.get("rows", []))
     return {key: row for key, row in picked.items() if key in keys}
 
 

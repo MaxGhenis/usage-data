@@ -1,6 +1,7 @@
 """The folders in which extract.py looks for Claude Code's session files."""
 
 import json
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -170,6 +171,20 @@ def test_the_ledger_is_compared_with_the_main_home_only(homes, ledger, main, cow
         day = extract.extract_daily(1)["2026-05-25"]
         assert {model.removeprefix("claude-"): sum(v) for model, v in day["human"]["claude"].items()} == counted
         assert not day["automated"]["claude"]
+
+
+def test_an_empty_result_in_the_cache_stops_no_refresh(homes, ledger):
+    """On January 1, 2027 the cache had one, of a session file in the main home that was gone."""
+    kept, = homes("app/cowork/user/org/local_1/.claude/projects/b/3.jsonl")
+    Path(kept).write_text(lines(dict(b=50)))
+    ledger(100)
+    extract.extract_daily(1)
+    gone = [extract.CLAUDE_ROOT / "a/gone.jsonl", extract.HOME / "logins/one/projects/a/gone.jsonl"]
+    with closing(extract._cache_conn()) as cache, cache:
+        cache.executemany("INSERT INTO files (path, stem, client, size, mtime, present, result, algo) VALUES (?, 'gone', 'claudecode', 1, 1, 0, '{}', 2)",
+                          [(str(path),) for path in gone])
+    day = extract.extract_daily(1)["2026-05-25"]["human"]["claude"]
+    assert {model: sum(v) for model, v in day.items()} == {"claude-ledger": 100, "claude-b": 50}
 
 
 @pytest.mark.parametrize("day, first", [("2026-05-25", ["ledger"]), ("2026-07-13", list("sra"))])
