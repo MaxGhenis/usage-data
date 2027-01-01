@@ -2055,7 +2055,9 @@ def _extract_daily(files, may_open, workers):
     )
     for client, paths in closed.items():
         daily.accounting[client]["closedFiles"] = len(paths)
+    con.execute("BEGIN")    # all results as they are now, even if another refresh has new ones meanwhile
     picked = dedupe_claude_rows(claude_results, lambda p: _claude_origin(p, origin_map))
+    con.commit()
     aggregate_claude(picked, daily)
     conversations, unread = antigravity.read(con, files["antigravity"], may_open)
     antigravity.add(conversations, daily)
